@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "uma-sluice"
+version = "0.1.0"
+description = "Cross-process Apple Silicon unified memory broker, cooperative reclaim coordinator, and per-lease GPU wired-budget splitter."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+    {name = "Lucas Pyle"}
+]
+keywords = [
+    "apple-silicon",
+    "mlx",
+    "metal",
+    "unified-memory",
+    "macos",
+    "local-ai",
+    "mps",
+    "memory-broker",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Hardware",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+mlx = ["mlx>=0.20"]
+mps = ["torch>=2.4"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+sluice = "sluice.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/LucasPyle/uma-sluice"
+Repository = "https://github.com/LucasPyle/uma-sluice"
+Issues = "https://github.com/LucasPyle/uma-sluice/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]

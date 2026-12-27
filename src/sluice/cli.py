@@ -1,0 +1,330 @@
+"""Command-line interface for `uma-sluice` (`sluice`).
+
+Commands:
+  sluice serve   - Run the local Unix-socket UMA admission daemon
+  sluice lease   - Run any command under a coordinated unified/GPU memory lease
+  sluice status  - Print current budgets, telemetry, and active leases
+  sluice watch   - Live terminal dashboard of budgets, pressure, leases & reclaim events
+  sluice doctor  - Inspect Apple Silicon RAM, wired limits, socket health, and top processes
+  sluice kv      - Estimate exact KV-cache bytes from a Hugging Face config.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import signal
+import sys
+import time
+from typing import Any, Sequence
+
+from .adapters.subprocess import run_leased_command
+from .client import Broker
+from .daemon import SluiceDaemon, __version__, default_socket_path
+from .kv import estimate_kv_from_file
+from .telemetry import default_telemetry
+from .types import BrokerUnavailable, Priority, SluiceError
+from .units import format_bytes, parse_bytes
+
+
+def _bar(used: int, total: int, width: int = 24) -> str:
+    if total <= 0:
+        return "░" * width
+    ratio = min(1.0, max(0.0, used / total))
+    filled = int(round(ratio * width))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _parse_duration_s(spec: str) -> float:
+    s = spec.strip().lower()
+    if s.endswith("ms"):
+        return max(0.0, float(s[:-2]) / 1000.0)
+    if s.endswith("s"):
+        return max(0.0, float(s[:-1]))
+    if s.endswith("m"):
+        return max(0.0, float(s[:-1]) * 60.0)
+    return max(0.0, float(s))
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    tel = default_telemetry()
+    snap = tel.sample()
+    mem = snap.memsize_bytes if snap.memsize_bytes > 0 else parse_bytes("16GiB")
+    budgets = Budgets_from_args(args, mem, snap.iogpu_wired_limit_bytes)
+
+    daemon = SluiceDaemon(
+        socket_path=args.socket,
+        telemetry=tel,
+        budgets=budgets,
+        start_warming=args.warming,
+    )
+
+    def _handle_sig(signum: int, frame: Any) -> None:
+        daemon.stop()
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    print(
+        f"uma-sluice {__version__} listening on {daemon.socket_path}\n"
+        f"  unified limit : {format_bytes(budgets.unified_limit_bytes)} (guard {format_bytes(budgets.guard_unified_bytes)})\n"
+        f"  gpu wired lim : {format_bytes(budgets.gpu_wired_limit_bytes)} (guard {format_bytes(budgets.guard_gpu_bytes)})",
+        flush=True,
+    )
+    daemon.serve_forever()
+    return 0
+
+
+def Budgets_from_args(args: argparse.Namespace, mem: int, iogpu_wired: int) -> Any:
+    from .types import Budgets
+
+    uni = parse_bytes(args.unified_limit) if args.unified_limit else None
+    gpu = parse_bytes(args.gpu_limit) if args.gpu_limit else None
+    g_uni = parse_bytes(args.guard) if args.guard else None
+    g_gpu = parse_bytes(args.gpu_guard) if args.gpu_guard else None
+    return Budgets.for_machine(
+        mem,
+        iogpu_wired_limit_bytes=iogpu_wired,
+        unified_limit_bytes=uni,
+        gpu_wired_limit_bytes=gpu,
+        guard_unified_bytes=g_uni,
+        guard_gpu_bytes=g_gpu,
+    )
+
+
+def _cmd_lease(args: argparse.Namespace) -> int:
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("sluice lease: missing command after --", file=sys.stderr)
+        return 2
+
+    if args.memory:
+        unified_bytes = parse_bytes(args.memory)
+    elif args.gb is not None:
+        unified_bytes = parse_bytes(f"{args.gb}GiB")
+    else:
+        print("sluice lease: specify --memory (e.g. 24GiB) or --gb", file=sys.stderr)
+        return 2
+
+    gpu_bytes = parse_bytes(args.gpu) if args.gpu else unified_bytes
+    wait_s = _parse_duration_s(args.wait) if args.wait else 0.0
+    return run_leased_command(
+        cmd,
+        unified_bytes=unified_bytes,
+        gpu_bytes=gpu_bytes,
+        priority=Priority.parse(args.priority),
+        preemptible=args.preemptible,
+        killable=args.killable,
+        wait_s=wait_s,
+        label=args.label or "",
+        socket_path=args.socket,
+    )
+
+
+def _format_status_text(st: dict[str, Any]) -> str:
+    b = st["budgets"]
+    hr = st["headroom"]
+    t = st["telemetry"]
+    lines = [
+        f"SLUICE {st.get('state', 'ready').upper()}  (epoch {st.get('epoch', 1)}, {format_bytes(b['memsize_bytes'])} RAM)",
+        f"  Unified   {_bar(hr['effective_unified_bytes'], b['unified_limit_bytes'])}  "
+        f"{format_bytes(hr['effective_unified_bytes'])} / {format_bytes(b['unified_limit_bytes'])} "
+        f"(avail {format_bytes(hr['unified_available_bytes'])})",
+        f"  GPU Wired {_bar(hr['effective_gpu_bytes'], b['gpu_wired_limit_bytes'])}  "
+        f"{format_bytes(hr['effective_gpu_bytes'])} / {format_bytes(b['gpu_wired_limit_bytes'])} "
+        f"(avail {format_bytes(hr['gpu_available_bytes'])})",
+        f"  Pressure  {str(t.get('pressure', 'unknown')).upper():<10}  "
+        f"Swap: {format_bytes(int(t.get('swap_used_bytes', 0)))}  "
+        f"Active leases: {st.get('active_lease_count', 0)}  Queued: {st.get('queued_waiters', 0)}",
+    ]
+    leases = st.get("leases") or []
+    if leases:
+        lines.append("")
+        lines.append(f"  {'CLIENT':<18} {'PRIO':<12} {'UNIFIED':>10} {'GPU LIM':>10} {'PID':>7}  {'FLAGS'}")
+        for l in leases:
+            flags = []
+            if l.get("preemptible"):
+                flags.append("preemptible")
+            if l.get("killable"):
+                flags.append("killable")
+            if l.get("disconnected"):
+                flags.append("reconciling")
+            lines.append(
+                f"  {str(l.get('label', l.get('client', '')))[:18]:<18} "
+                f"{str(l.get('priority', '')):<12} "
+                f"{format_bytes(int(l['unified_bytes'])):>10} "
+                f"{format_bytes(int(l['current_gpu_limit_bytes'])):>10} "
+                f"{int(l['pid']):>7}  {','.join(flags)}"
+            )
+    events = st.get("recent_events") or []
+    if events:
+        lines.append("")
+        lines.append("  Recent events:")
+        for ev in events[-5:]:
+            kind = ev.get("kind", "")
+            client = ev.get("client", ev.get("lease_id", ""))
+            extra = f" level={ev['level']}" if "level" in ev else ""
+            lines.append(f"    - {kind}: {client}{extra}")
+    return "\n".join(lines)
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    try:
+        with Broker.connect(socket_path=args.socket, client_name="sluice-cli", runtime="cli", caps=()) as b:
+            st = b.status(include_leases=True)
+    except BrokerUnavailable as exc:
+        print(f"sluice: {exc.message}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(st, indent=2))
+    else:
+        print(_format_status_text(st))
+    return 0
+
+
+def _cmd_watch(args: argparse.Namespace) -> int:
+    interval = max(0.2, float(args.interval))
+    try:
+        with Broker.connect(socket_path=args.socket, client_name="sluice-watch", runtime="cli", caps=()) as b:
+            while True:
+                st = b.status(include_leases=True)
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.write(_format_status_text(st) + "\n")
+                sys.stdout.flush()
+                time.sleep(interval)
+    except KeyboardInterrupt:
+        return 0
+    except SluiceError as exc:
+        print(f"sluice watch: {exc.message}", file=sys.stderr)
+        return 1
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    tel = default_telemetry()
+    snap = tel.sample()
+    sock = Path(args.socket) if args.socket else default_socket_path()
+    report: dict[str, Any] = {
+        "version": __version__,
+        "platform": platform.platform(),
+        "machine": platform.machine(),
+        "python": platform.python_version(),
+        "socket_path": str(sock),
+        "socket_path_bytes": len(str(sock).encode("utf-8")),
+        "socket_path_ok": len(str(sock).encode("utf-8")) <= 103,
+        "socket_exists": sock.exists(),
+        "telemetry": snap.to_dict(),
+        "top_processes": tel.list_top_processes(limit=8),
+    }
+    try:
+        with Broker.connect(socket_path=sock, client_name="sluice-doctor", runtime="cli", caps=(), timeout=1.5) as b:
+            report["daemon_reachable"] = True
+            report["daemon_state"] = b.status(include_leases=False).get("state")
+    except SluiceError:
+        report["daemon_reachable"] = False
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+        return 0
+
+    print(f"uma-sluice doctor ({__version__})")
+    print(f"  Machine      : {report['machine']} · {report['platform']}")
+    print(f"  RAM          : {format_bytes(snap.memsize_bytes)} (used {format_bytes(snap.used_unified_bytes)}, wired {format_bytes(snap.wired_bytes)})")
+    print(f"  Pressure     : {snap.pressure.label.upper()} (level_pct={snap.memorystatus_level_pct}, swap={format_bytes(snap.swap_used_bytes)})")
+    wired_note = format_bytes(snap.iogpu_wired_limit_bytes) if snap.iogpu_wired_limit_bytes > 0 else "system default (~75%)"
+    print(f"  IOGPU wired  : {wired_note}")
+    print(f"  Socket path  : {sock} ({report['socket_path_bytes']}/103 bytes, ok={report['socket_path_ok']})")
+    print(f"  Daemon live  : {report['daemon_reachable']}")
+    if report["top_processes"]:
+        print("  Top same-UID memory consumers:")
+        for p in report["top_processes"][:6]:
+            print(f"    - pid {p['pid']:<6} {str(p['name']):<24} {format_bytes(int(p['phys_footprint_bytes']))}")
+    return 0
+
+
+def _cmd_kv(args: argparse.Namespace) -> int:
+    est = estimate_kv_from_file(
+        args.config,
+        tokens=args.tokens,
+        sequences=args.sequences,
+        kv_dtype=args.dtype,
+        mla_mode=args.mla_mode,
+    )
+    if args.json:
+        print(json.dumps(est.to_dict(), indent=2))
+    else:
+        print(f"KV Cache Estimate ({est.provenance})")
+        print(f"  Total (with margin) : {format_bytes(est.total_bytes)} ({est.total_bytes:,} bytes)")
+        print(f"  Steady bytes/token  : {est.bytes_per_token_steady:,.1f} B/tok")
+        if est.attention_bytes:
+            print(f"  Attention tensors   : {format_bytes(est.attention_bytes)}")
+        if est.mla_bytes:
+            print(f"  MLA cache           : {format_bytes(est.mla_bytes)}")
+        if est.recurrent_bytes:
+            print(f"  Recurrent/SSM state : {format_bytes(est.recurrent_bytes)}")
+        for n in est.notes:
+            print(f"  Note: {n}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="sluice", description="Apple Silicon cross-process UMA broker & GPU wired-budget splitter.")
+    p.add_argument("--socket", default=None, help="Override Unix socket path (or set SLUICE_SOCKET)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("serve", help="Run the Sluice daemon")
+    ps.add_argument("--unified-limit", default=None, help="Unified memory ceiling (e.g. 96GiB)")
+    ps.add_argument("--gpu-limit", default=None, help="GPU wired memory ceiling (e.g. 72GiB)")
+    ps.add_argument("--guard", default=None, help="Unified safety guard band (e.g. 4GiB)")
+    ps.add_argument("--gpu-guard", default=None, help="GPU wired safety guard band (e.g. 2GiB)")
+    ps.add_argument("--warming", action="store_true", help="Start in 10s warming window for reattach")
+    ps.set_defaults(func=_cmd_serve)
+
+    pl = sub.add_parser("lease", help="Run a command under a coordinated Sluice lease")
+    pl.add_argument("--memory", default=None, help="Unified memory peak (e.g. 24GiB, 16GB)")
+    pl.add_argument("--gb", type=float, default=None, help="Unified memory peak in GiB")
+    pl.add_argument("--gpu", default=None, help="GPU wired memory peak (defaults to --memory)")
+    pl.add_argument("--priority", default="standard", help="interactive|standard|batch|background")
+    pl.add_argument("--wait", default="0s", help="Max queue wait duration (e.g. 30s, 500ms)")
+    pl.add_argument("--preemptible", action="store_true", default=None, help="Mark lease preemptible")
+    pl.add_argument("--killable", action="store_true", help="Allow graceful SIGTERM->SIGKILL on evict")
+    pl.add_argument("--label", default=None, help="Human label shown in watch/status")
+    pl.add_argument("command", nargs=argparse.REMAINDER, help="Command to run after --")
+    pl.set_defaults(func=_cmd_lease)
+
+    pst = sub.add_parser("status", help="Show current broker status")
+    pst.add_argument("--json", action="store_true", help="Output raw JSON")
+    pst.set_defaults(func=_cmd_status)
+
+    pw = sub.add_parser("watch", help="Live terminal dashboard")
+    pw.add_argument("--interval", type=float, default=0.5, help="Refresh interval in seconds")
+    pw.set_defaults(func=_cmd_watch)
+
+    pd = sub.add_parser("doctor", help="Diagnose Apple Silicon memory, wired limits & daemon health")
+    pd.add_argument("--json", action="store_true", help="Output raw JSON")
+    pd.set_defaults(func=_cmd_doctor)
+
+    pk = sub.add_parser("kv", help="Estimate KV-cache bytes from a model config.json")
+    pk.add_argument("config", help="Path to Hugging Face config.json")
+    pk.add_argument("--tokens", type=int, default=32768, help="Prompt + max_tokens length")
+    pk.add_argument("--sequences", type=int, default=1, help="Concurrent sequences")
+    pk.add_argument("--dtype", default="bf16", help="bf16|fp16|fp8|q8|q4")
+    pk.add_argument("--mla-mode", default="compressed", choices=("compressed", "decompressed"))
+    pk.add_argument("--json", action="store_true")
+    pk.set_defaults(func=_cmd_kv)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

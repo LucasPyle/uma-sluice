@@ -1,0 +1,4 @@
+{"v":1,"id":1,"op":"hello","client":"conformance-client","runtime":"mlx","caps":["trim","unwire","yield"],"priority":"background"}
+{"v":1,"id":2,"op":"acquire","unified_bytes":1073741824,"gpu_bytes":1073741824,"priority":"background","preemptible":true,"wait_ms":0,"label":"step-1"}
+{"v":1,"id":3,"op":"status","include_leases":false}
+{"v":1,"id":4,"op":"release","lease_id":"$LEASE_ID"}

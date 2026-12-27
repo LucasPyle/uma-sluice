@@ -1,0 +1,153 @@
+{
+  "mode": "metal",
+  "mlx_version": "0.32.5",
+  "machine_ram_bytes": 137438953472,
+  "controlled_headroom_bytes": 3811783475,
+  "workers": {
+    "fg": {
+      "role": "fg-llm",
+      "pid": 28578,
+      "ttft_ms": 321.62,
+      "yields": 0,
+      "steps": 5
+    },
+    "batch": {
+      "role": "batch-img",
+      "pid": 28575,
+      "ttft_ms": 0.29,
+      "yields": 1,
+      "steps": 10
+    },
+    "bg": {
+      "role": "bg-embed",
+      "pid": 28574,
+      "ttft_ms": 0.24,
+      "yields": 1,
+      "steps": 12
+    }
+  },
+  "broker_stats": {
+    "grants_total": 5,
+    "denials_total": 20,
+    "reclaims_issued": 6
+  },
+  "recent_events": [
+    {
+      "ts_ns": 404011233550041,
+      "kind": "reclaim_ack",
+      "lease_id": "L_1336929b5816b2b8",
+      "level": "trim",
+      "status": "done",
+      "freed_est_bytes": 4100
+    },
+    {
+      "ts_ns": 404011233696083,
+      "kind": "reclaim_issued",
+      "lease_id": "L_1336929b5816b2b8",
+      "client": "bg-embed",
+      "level": "unwire",
+      "need_unified_bytes": 1374276813,
+      "need_gpu_bytes": 1299614925
+    },
+    {
+      "ts_ns": 404011233706750,
+      "kind": "reclaim_issued",
+      "lease_id": "L_c2dc634c9176f112",
+      "client": "batch-img",
+      "level": "unwire",
+      "need_unified_bytes": 1374276813,
+      "need_gpu_bytes": 1299614925
+    },
+    {
+      "ts_ns": 404011234079458,
+      "kind": "reclaim_ack",
+      "lease_id": "L_1336929b5816b2b8",
+      "level": "unwire",
+      "status": "done",
+      "freed_est_bytes": 0
+    },
+    {
+      "ts_ns": 404011234154250,
+      "kind": "reclaim_issued",
+      "lease_id": "L_1336929b5816b2b8",
+      "client": "bg-embed",
+      "level": "yield",
+      "need_unified_bytes": 1374276813,
+      "need_gpu_bytes": 1299614925
+    },
+    {
+      "ts_ns": 404011234188250,
+      "kind": "reclaim_ack",
+      "lease_id": "L_c2dc634c9176f112",
+      "level": "unwire",
+      "status": "done",
+      "freed_est_bytes": 0
+    },
+    {
+      "ts_ns": 404011234283000,
+      "kind": "reclaim_issued",
+      "lease_id": "L_c2dc634c9176f112",
+      "client": "batch-img",
+      "level": "yield",
+      "need_unified_bytes": 1374276813,
+      "need_gpu_bytes": 1299614925
+    },
+    {
+      "ts_ns": 404011295348208,
+      "kind": "released",
+      "lease_id": "L_1336929b5816b2b8",
+      "client": "bg-embed"
+    },
+    {
+      "ts_ns": 404011310921333,
+      "kind": "released",
+      "lease_id": "L_c2dc634c9176f112",
+      "client": "batch-img"
+    },
+    {
+      "ts_ns": 404011554198666,
+      "kind": "granted",
+      "lease_id": "L_6ce9125b28c970ac",
+      "client": "fg-llm",
+      "priority": "interactive",
+      "unified_bytes": 2147483648,
+      "gpu_bytes": 2147483648
+    },
+    {
+      "ts_ns": 404011656849541,
+      "kind": "granted",
+      "lease_id": "L_d4b23ebb3c77c220",
+      "client": "batch-img",
+      "priority": "batch",
+      "unified_bytes": 1610612736,
+      "gpu_bytes": 1610612736
+    },
+    {
+      "ts_ns": 404011657037541,
+      "kind": "granted",
+      "lease_id": "L_8bc3d8a0283527b8",
+      "client": "bg-embed",
+      "priority": "background",
+      "unified_bytes": 1073741824,
+      "gpu_bytes": 1073741824
+    },
+    {
+      "ts_ns": 404011951337041,
+      "kind": "released",
+      "lease_id": "L_d4b23ebb3c77c220",
+      "client": "batch-img"
+    },
+    {
+      "ts_ns": 404012083572958,
+      "kind": "released",
+      "lease_id": "L_6ce9125b28c970ac",
+      "client": "fg-llm"
+    },
+    {
+      "ts_ns": 404012101018166,
+      "kind": "released",
+      "lease_id": "L_8bc3d8a0283527b8",
+      "client": "bg-embed"
+    }
+  ]
+}
