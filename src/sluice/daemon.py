@@ -31,7 +31,7 @@ from .telemetry import TelemetryProvider, default_telemetry
 from .types import Budgets, Priority, ProcessIdentity
 from .units import require_non_negative_int
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 _DARWIN_SUN_PATH_MAX = 103
 
 
@@ -96,6 +96,7 @@ class _PendingWaiter:
     killable: bool
     reclaim_cost: int
     label: str
+    parent_lease_id: str | None
     deadline_ns: int
     event: threading.Event = field(default_factory=threading.Event)
     outcome: AdmissionOutcome | None = None
@@ -314,6 +315,7 @@ class SluiceDaemon:
                     killable=w.killable,
                     reclaim_cost=w.reclaim_cost,
                     caps=w.conn.caps,
+                    parent_lease_id=w.parent_lease_id,
                 )
                 if outcome.granted:
                     w.outcome = outcome
@@ -334,7 +336,7 @@ class SluiceDaemon:
                         self._dispatch_reclaim(cmd.conn_id, cmd.to_event())
                     highest_blocked_prio = w.priority
                     remaining.append(w)
-                elif outcome.error_code in ("warming", "memory_pressure"):
+                elif outcome.error_code in ("warming", "memory_pressure", "thermal_pressure"):
                     highest_blocked_prio = w.priority
                     remaining.append(w)
                 else:
@@ -533,6 +535,8 @@ class SluiceDaemon:
             return
         killable = bool(msg.get("killable", False))
         label = str(msg.get("label") or client.client_name)[:80]
+        raw_parent = msg.get("parent_lease_id")
+        parent_lease_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent.strip() else None
 
         ident, err = self._resolve_target_identity(client, msg.get("target_pid"))
         if err is not None or ident is None:
@@ -559,8 +563,9 @@ class SluiceDaemon:
                 killable=killable,
                 reclaim_cost=reclaim_cost,
                 caps=client.caps,
+                parent_lease_id=parent_lease_id,
             )
-            if outcome.granted or wait_ms == 0 or outcome.error_code not in ("insufficient_memory", "warming", "memory_pressure"):
+            if outcome.granted or wait_ms == 0 or outcome.error_code not in ("insufficient_memory", "warming", "memory_pressure", "thermal_pressure"):
                 self._send_acquire_outcome(client, req_id, outcome)
                 return
 
@@ -586,6 +591,7 @@ class SluiceDaemon:
                 killable=killable,
                 reclaim_cost=reclaim_cost,
                 label=label,
+                parent_lease_id=parent_lease_id,
                 deadline_ns=deadline_ns,
             )
             self._waiters.append(waiter)
@@ -637,6 +643,8 @@ class SluiceDaemon:
         preemptible = bool(msg.get("preemptible", priority <= Priority.BATCH))
         killable = bool(msg.get("killable", False))
         label = str(msg.get("label") or client.client_name)[:80]
+        raw_parent = msg.get("parent_lease_id")
+        parent_lease_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent.strip() else None
         outcome = self.engine.reattach(
             conn_id=client.conn_id,
             lease_id=lease_id,

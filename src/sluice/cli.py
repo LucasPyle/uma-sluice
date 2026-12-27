@@ -22,9 +22,12 @@ import time
 from typing import Any, Sequence
 
 from .adapters.subprocess import run_leased_command
+from .calibrate import ProfileRegistry, config_fingerprint, fit_kv_samples
 from .client import Broker
 from .daemon import SluiceDaemon, __version__, default_socket_path
+from .gate import GateConfig, SluiceGateServer
 from .kv import estimate_kv_from_file
+from .privacy import PrivacyMode
 from .telemetry import default_telemetry
 from .types import BrokerUnavailable, Priority, SluiceError
 from .units import format_bytes, parse_bytes
@@ -139,8 +142,9 @@ def _format_status_text(st: dict[str, Any]) -> str:
         f"{format_bytes(hr['effective_gpu_bytes'])} / {format_bytes(b['gpu_wired_limit_bytes'])} "
         f"(avail {format_bytes(hr['gpu_available_bytes'])})",
         f"  Pressure  {str(t.get('pressure', 'unknown')).upper():<10}  "
+        f"Thermal: {str(t.get('thermal', 'unknown')).upper():<8}  "
         f"Swap: {format_bytes(int(t.get('swap_used_bytes', 0)))}  "
-        f"Active leases: {st.get('active_lease_count', 0)}  Queued: {st.get('queued_waiters', 0)}",
+        f"Active: {st.get('active_lease_count', 0)}  Queued: {st.get('queued_waiters', 0)}",
     ]
     leases = st.get("leases") or []
     if leases:
@@ -234,7 +238,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"uma-sluice doctor ({__version__})")
     print(f"  Machine      : {report['machine']} · {report['platform']}")
     print(f"  RAM          : {format_bytes(snap.memsize_bytes)} (used {format_bytes(snap.used_unified_bytes)}, wired {format_bytes(snap.wired_bytes)})")
-    print(f"  Pressure     : {snap.pressure.label.upper()} (level_pct={snap.memorystatus_level_pct}, swap={format_bytes(snap.swap_used_bytes)})")
+    print(f"  Pressure     : {snap.pressure.label.upper()} (thermal={snap.thermal.label.upper()}, level_pct={snap.memorystatus_level_pct}, swap={format_bytes(snap.swap_used_bytes)})")
     wired_note = format_bytes(snap.iogpu_wired_limit_bytes) if snap.iogpu_wired_limit_bytes > 0 else "system default (~75%)"
     print(f"  IOGPU wired  : {wired_note}")
     print(f"  Socket path  : {sock} ({report['socket_path_bytes']}/103 bytes, ok={report['socket_path_ok']})")
@@ -268,6 +272,74 @@ def _cmd_kv(args: argparse.Namespace) -> int:
             print(f"  Recurrent/SSM state : {format_bytes(est.recurrent_bytes)}")
         for n in est.notes:
             print(f"  Note: {n}")
+    return 0
+
+
+def _cmd_gate(args: argparse.Namespace) -> int:
+    host, _, port_s = args.listen.rpartition(":")
+    listen_host = host or "127.0.0.1"
+    listen_port = int(port_s) if port_s else 8081
+    cfg = GateConfig(
+        upstream_url=args.upstream,
+        listen_host=listen_host,
+        listen_port=listen_port,
+        socket_path=args.socket,
+        request_memory_bytes=parse_bytes(args.request_memory),
+        request_gpu_bytes=parse_bytes(args.request_gpu) if args.request_gpu else None,
+        priority=Priority.parse(args.priority),
+        wait_s=_parse_duration_s(args.wait),
+        model_config_path=args.model_config,
+        kv_dtype=args.kv_dtype,
+        privacy_mode=PrivacyMode(args.privacy),
+        backend_kind=args.backend,
+        template_verified=args.template_verified,
+    )
+    server = SluiceGateServer(cfg)
+
+    def _sig(signum: int, frame: Any) -> None:
+        server.stop()
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+    print(
+        f"uma-sluice gate {__version__} listening on http://{listen_host}:{listen_port} -> {args.upstream}\n"
+        f"  request envelope : {format_bytes(cfg.request_memory_bytes)} (priority={cfg.priority.label}, wait={cfg.wait_s}s, privacy={cfg.privacy_mode.value})",
+        flush=True,
+    )
+    server.serve_forever()
+    return 0
+
+
+def _cmd_calibrate(args: argparse.Namespace) -> int:
+    samples: list[tuple[int, int]] = []
+    for item in args.samples.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        tok_s, _, mem_s = item.partition(":")
+        if not mem_s:
+            print(f"invalid sample {item!r}; expected TOKENS:SIZE (e.g. 8192:1.2GiB)", file=sys.stderr)
+            return 2
+        samples.append((int(tok_s), parse_bytes(mem_s)))
+    sha = config_fingerprint(args.config)
+    prof = fit_kv_samples(
+        samples,
+        config_sha256=sha,
+        runtime=args.runtime,
+        runtime_version=args.runtime_version,
+        kv_dtype=args.dtype,
+    )
+    if args.save:
+        reg = ProfileRegistry(args.registry)
+        reg.save(prof)
+    if args.json:
+        print(json.dumps(prof.to_dict(), indent=2))
+    else:
+        print(f"Calibrated KV Profile: {prof.profile_key}")
+        print(f"  Base overhead : {format_bytes(prof.base_overhead_bytes)}")
+        print(f"  Slope         : {prof.bytes_per_token:,.1f} B/token (R^2={prof.r_squared})")
+        print(f"  O(T^2) warn   : {prof.quadratic_warning}")
+        print(f"  32K prediction: {format_bytes(prof.predict_bytes(32768))}")
     return 0
 
 
@@ -316,6 +388,31 @@ def build_parser() -> argparse.ArgumentParser:
     pk.add_argument("--mla-mode", default="compressed", choices=("compressed", "decompressed"))
     pk.add_argument("--json", action="store_true")
     pk.set_defaults(func=_cmd_kv)
+
+    pg = sub.add_parser("gate", help="Run OpenAI/Anthropic reverse-proxy gate returning 503 Retry-After under budget pressure")
+    pg.add_argument("--upstream", required=True, help="Upstream server URL (e.g. http://127.0.0.1:8080)")
+    pg.add_argument("--listen", default="127.0.0.1:8081", help="Local bind host:port")
+    pg.add_argument("--request-memory", default="4GiB", help="Base unified memory reservation per request")
+    pg.add_argument("--request-gpu", default=None, help="Base GPU wired reservation per request")
+    pg.add_argument("--priority", default="interactive", help="interactive|standard|batch|background")
+    pg.add_argument("--wait", default="10s", help="Max queue wait before returning 503 Retry-After")
+    pg.add_argument("--model-config", default=None, help="Optional config.json for token-aware KV pricing")
+    pg.add_argument("--kv-dtype", default="bf16", help="KV dtype for config.json pricing")
+    pg.add_argument("--privacy", default="shared", choices=("shared", "principal", "stateless"))
+    pg.add_argument("--backend", default="mlx_lm", choices=("vllm", "omlx", "llamacpp", "mlx_lm", "ollama"))
+    pg.add_argument("--template-verified", action="store_true", help="Assert chat template passed verify_template_nonce_position()")
+    pg.set_defaults(func=_cmd_gate)
+
+    pc = sub.add_parser("calibrate", help="Fit and save an empirical KV-cache memory profile from measured samples")
+    pc.add_argument("--config", required=True, help="Path to Hugging Face config.json")
+    pc.add_argument("--runtime", default="mlx", help="Runtime identifier (mlx|omlx|vllm|llamacpp)")
+    pc.add_argument("--runtime-version", default="0.0", help="Runtime version string")
+    pc.add_argument("--dtype", default="bf16", help="KV cache dtype")
+    pc.add_argument("--samples", required=True, help="Comma-separated TOKENS:SIZE pairs (e.g. 1024:256MiB,8192:1.2GiB,32768:4.2GiB)")
+    pc.add_argument("--save", action="store_true", help="Save calibrated profile to registry")
+    pc.add_argument("--registry", default=None, help="Optional custom profile registry JSON path")
+    pc.add_argument("--json", action="store_true")
+    pc.set_defaults(func=_cmd_calibrate)
 
     return p
 

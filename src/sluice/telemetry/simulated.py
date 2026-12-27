@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 import os
 import socket
 
-from ..types import PressureLevel, ProcessIdentity, TelemetrySnapshot
+from ..types import PressureLevel, ProcessIdentity, TelemetrySnapshot, ThermalState
 from ..units import GIB
 
 
@@ -33,12 +33,14 @@ class SimulatedTelemetry:
         base_wired_bytes: int = 10 * GIB,
         iogpu_wired_limit_bytes: int = 0,
         pressure: PressureLevel = PressureLevel.NORMAL,
+        thermal: ThermalState = ThermalState.NOMINAL,
     ) -> None:
         self.memsize_bytes = memsize_bytes
         self.base_used_bytes = base_used_bytes
         self.base_wired_bytes = base_wired_bytes
         self.iogpu_wired_limit_bytes = iogpu_wired_limit_bytes
         self.pressure = pressure
+        self.thermal = thermal
         self.swap_used_bytes = 0
         self.compressions_total = 0
         self.swapouts_total = 0
@@ -129,6 +131,7 @@ class SimulatedTelemetry:
             compressions_total=self.compressions_total,
             swapouts_total=self.swapouts_total,
             pressure=self.pressure,
+            thermal=self.thermal,
             memorystatus_level_pct=int(round(100 * free / max(1, self.memsize_bytes))),
             iogpu_wired_limit_bytes=self.iogpu_wired_limit_bytes,
             boot_session_uuid="SIM-BOOT-0001",

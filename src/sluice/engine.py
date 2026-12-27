@@ -35,6 +35,7 @@ from .types import (
     ReclaimCommand,
     ReclaimLevel,
     TelemetrySnapshot,
+    ThermalState,
 )
 from .units import require_non_negative_int
 
@@ -233,6 +234,7 @@ class SluiceEngine:
         killable: bool = False,
         reclaim_cost: int = 10,
         caps: tuple[str, ...] = (),
+        parent_lease_id: str | None = None,
         snap: TelemetrySnapshot | None = None,
     ) -> AdmissionOutcome:
         """Attempt immediate non-blocking admission under both budgets."""
@@ -307,6 +309,44 @@ class SluiceEngine:
                     retry_after_ms=rem_ms,
                 )
 
+            # Thermal policy: pause background at SERIOUS, batch at CRITICAL (interactive stays responsive)
+            if s.thermal >= ThermalState.SERIOUS and priority == Priority.BACKGROUND:
+                self._denials_total += 1
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="thermal_pressure",
+                    error_message=f"Background admission paused while macOS thermal state is {s.thermal.label.upper()}",
+                    retry_after_ms=5000,
+                    detail={"thermal": s.thermal.label},
+                )
+            if s.thermal >= ThermalState.CRITICAL and priority == Priority.BATCH:
+                self._denials_total += 1
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="thermal_pressure",
+                    error_message="Batch admission paused while macOS thermal state is CRITICAL",
+                    retry_after_ms=5000,
+                    detail={"thermal": s.thermal.label},
+                )
+
+            # Validate hierarchical parent_lease_id (resident model handle owned by same conn + PID)
+            if parent_lease_id is not None:
+                parent = self._leases.get(parent_lease_id)
+                if parent is None or parent.conn_id != conn_id or parent.identity.pid != identity.pid:
+                    self._denials_total += 1
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="invalid_parent_lease",
+                        error_message="parent_lease_id must refer to an active lease owned by the same connection and PID",
+                    )
+                if parent.release_when_children_done:
+                    self._denials_total += 1
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="invalid_parent_lease",
+                        error_message="parent lease is draining and cannot accept new child requests",
+                    )
+
             # Budget inequalities
             u_uni, u_gpu, _ = self._unmaterialized_locked()
             uni_ceiling = self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes
@@ -371,6 +411,7 @@ class SluiceEngine:
                 granted_ns=now,
                 baseline_footprint_bytes=base_fp,
                 current_gpu_limit_bytes=req_gpu,
+                parent_lease_id=parent_lease_id,
             )
             self._leases[lease_id] = lease
             self._grants_total += 1
@@ -471,15 +512,35 @@ class SluiceEngine:
             )
 
     def release(self, *, conn_id: str, lease_id: str) -> bool:
-        """Voluntary release by the owning connection."""
+        """Voluntary release by the owning connection.
+
+        If this lease is a resident-model parent with active child request leases,
+        defer parent removal until the last child releases so weight charges never
+        vanish underneath active streams.
+        """
         with self._lock:
             lease = self._leases.get(lease_id)
             if lease is None or lease.conn_id != conn_id:
                 return False
+            active_children = [l for l in self._leases.values() if l.parent_lease_id == lease_id]
+            if active_children:
+                lease.release_when_children_done = True
+                self._record_event("parent_release_deferred", lease_id=lease_id, active_children=len(active_children))
+                return True
+            parent_id = lease.parent_lease_id
             self._leases.pop(lease_id, None)
             self._active_reclaims.pop(lease_id, None)
             self._cleanup_pid_baseline_locked(lease.identity.pid)
             self._record_event("released", lease_id=lease_id, client=lease.client_name)
+            # If this was the last child of a deferred parent, release the parent now.
+            if parent_id is not None:
+                parent = self._leases.get(parent_id)
+                if parent is not None and parent.release_when_children_done:
+                    if not any(l.parent_lease_id == parent_id for l in self._leases.values()):
+                        self._leases.pop(parent_id, None)
+                        self._active_reclaims.pop(parent_id, None)
+                        self._cleanup_pid_baseline_locked(parent.identity.pid)
+                        self._record_event("released_deferred_parent", lease_id=parent_id)
             return True
 
     def on_disconnect(self, conn_id: str) -> int:
@@ -546,6 +607,7 @@ class SluiceEngine:
                 deadline_ms = {
                     ReclaimLevel.TRIM: 250,
                     ReclaimLevel.UNWIRE: 250,
+                    ReclaimLevel.SHED: 2000,
                     ReclaimLevel.YIELD: 8000,
                     ReclaimLevel.EVICT: 10000,
                 }[next_level]
@@ -598,6 +660,8 @@ class SluiceEngine:
             ladder.append(ReclaimLevel.TRIM)
         if "unwire" in caps and need_gpu > 0:
             ladder.append(ReclaimLevel.UNWIRE)
+        if "shed" in caps:
+            ladder.append(ReclaimLevel.SHED)
         if "yield" in caps or victim.preemptible:
             ladder.append(ReclaimLevel.YIELD)
         if victim.killable:

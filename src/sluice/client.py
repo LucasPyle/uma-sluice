@@ -43,6 +43,7 @@ class _LeaseSpec:
     reclaim_cost: int
     label: str
     target_pid: int | None
+    parent_lease_id: str | None
     apply: str | None
     wait_ms: int
 
@@ -61,6 +62,7 @@ class Lease:
         spec: _LeaseSpec,
         on_trim: ReclaimHandler | None = None,
         on_unwire: ReclaimHandler | None = None,
+        on_shed: ReclaimHandler | None = None,
         on_yield: Callable[[], None] | None = None,
         on_evict: Callable[[], None] | None = None,
     ) -> None:
@@ -72,6 +74,7 @@ class Lease:
         self._spec = spec
         self._on_trim = on_trim
         self._on_unwire = on_unwire
+        self._on_shed = on_shed
         self._on_yield = on_yield
         self._on_evict = on_evict
         self._yield_requested = threading.Event()
@@ -131,6 +134,12 @@ class Lease:
                 new_gpu_limit_bytes=new_gpu_limit,
             )
 
+        elif level == ReclaimLevel.SHED.value:
+            if self._on_shed is not None:
+                res = self._on_shed(event)
+                freed_est = int(res or 0)
+            self._broker._send_reclaimed(self.lease_id, level, freed_est_bytes=freed_est)
+
         elif level == ReclaimLevel.YIELD.value:
             self._yield_requested.set()
             if self._on_yield is not None:
@@ -178,10 +187,12 @@ class Lease:
             reclaim_cost=self._spec.reclaim_cost,
             label=self._spec.label,
             target_pid=self._spec.target_pid,
+            parent_lease_id=self._spec.parent_lease_id,
             apply=self._spec.apply,
             wait=wait_ms / 1000.0,
             on_trim=self._on_trim,
             on_unwire=self._on_unwire,
+            on_shed=self._on_shed,
             on_yield=self._on_yield,
             on_evict=self._on_evict,
         )
@@ -409,7 +420,7 @@ class Broker:
             message = str(err.get("message") or "request failed")
             retry = err.get("retry_after_ms")
             detail = err.get("detail") if isinstance(err.get("detail"), dict) else {}
-            if code in ("insufficient_memory", "memory_pressure", "telemetry_unavailable", "warming", "queue_timeout"):
+            if code in ("insufficient_memory", "memory_pressure", "thermal_pressure", "telemetry_unavailable", "warming", "queue_timeout"):
                 raise AdmissionDenied(code, message, retry_after_ms=retry, detail=detail)
             raise SluiceError(code, message, retry_after_ms=retry, detail=detail)
         return reply
@@ -462,9 +473,11 @@ class Broker:
         wait: float = 0.0,
         label: str = "",
         target_pid: int | None = None,
+        parent_lease_id: str | None = None,
         apply: str | None = None,
         on_trim: ReclaimHandler | None = None,
         on_unwire: ReclaimHandler | None = None,
+        on_shed: ReclaimHandler | None = None,
         on_yield: Callable[[], None] | None = None,
         on_evict: Callable[[], None] | None = None,
     ) -> Lease:
@@ -498,6 +511,8 @@ class Broker:
             req["preemptible"] = bool(preemptible)
         if target_pid is not None:
             req["target_pid"] = int(target_pid)
+        if parent_lease_id is not None:
+            req["parent_lease_id"] = str(parent_lease_id)
 
         reply = self._rpc(req, timeout=max(self.timeout, (wait_ms / 1000.0) + 2.0))
         spec = _LeaseSpec(
@@ -509,6 +524,7 @@ class Broker:
             reclaim_cost=reclaim_cost,
             label=label or self.client_name,
             target_pid=target_pid,
+            parent_lease_id=parent_lease_id,
             apply=apply,
             wait_ms=wait_ms,
         )
@@ -521,6 +537,7 @@ class Broker:
             spec=spec,
             on_trim=on_trim,
             on_unwire=on_unwire,
+            on_shed=on_shed,
             on_yield=on_yield,
             on_evict=on_evict,
         )

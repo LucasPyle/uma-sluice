@@ -64,9 +64,36 @@ class PressureLevel(IntEnum):
         return self.name.lower()
 
 
+class ThermalState(IntEnum):
+    """macOS Apple Silicon thermal pressure state (com.apple.system.thermalpressurelevel)."""
+
+    UNKNOWN = -1
+    NOMINAL = 0
+    FAIR = 10
+    SERIOUS = 20
+    CRITICAL = 30
+
+    @classmethod
+    def from_notify_level(cls, raw: int) -> ThermalState:
+        if raw < 0:
+            return cls.UNKNOWN
+        if raw >= 30:
+            return cls.CRITICAL
+        if raw >= 20:
+            return cls.SERIOUS
+        if raw >= 10:
+            return cls.FAIR
+        return cls.NOMINAL
+
+    @property
+    def label(self) -> str:
+        return self.name.lower()
+
+
 class ReclaimLevel(StrEnum):
     TRIM = "trim"
     UNWIRE = "unwire"
+    SHED = "shed"
     YIELD = "yield"
     EVICT = "evict"
 
@@ -115,6 +142,7 @@ class TelemetrySnapshot:
     compressions_total: int
     swapouts_total: int
     pressure: PressureLevel
+    thermal: ThermalState = ThermalState.NOMINAL
     memorystatus_level_pct: int | None = None
     iogpu_wired_limit_bytes: int = 0
     gpu_in_use_bytes: int | None = None
@@ -127,6 +155,8 @@ class TelemetrySnapshot:
         d = asdict(self)
         d["pressure"] = self.pressure.label
         d["pressure_code"] = int(self.pressure)
+        d["thermal"] = self.thermal.label
+        d["thermal_code"] = int(self.thermal)
         return d
 
 
@@ -233,6 +263,8 @@ class LeaseRecord:
     current_gpu_limit_bytes: int = 0
     disconnected_ns: int | None = None
     reattach_only: bool = False
+    parent_lease_id: str | None = None
+    release_when_children_done: bool = False
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -254,6 +286,7 @@ class LeaseRecord:
             "caps": list(self.caps),
             "reclaim_count": self.reclaim_count,
             "disconnected": self.disconnected_ns is not None,
+            "parent_lease_id": self.parent_lease_id,
         }
         if include_id:
             out["lease_id"] = self.lease_id

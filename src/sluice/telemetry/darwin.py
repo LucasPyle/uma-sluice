@@ -21,7 +21,7 @@ import struct
 import time
 from typing import Any
 
-from ..types import PressureLevel, ProcessIdentity, TelemetrySnapshot
+from ..types import PressureLevel, ProcessIdentity, TelemetrySnapshot, ThermalState
 
 # Mach & BSD constants (macOS arm64 / x86_64)
 _HOST_VM_INFO64 = 4
@@ -170,6 +170,16 @@ class DarwinTelemetry:
         self._tb_numer, self._tb_denom = self._query_timebase()
         self._memsize = self._sysctl_u64("hw.memsize") or 0
         self._boot_uuid = self._sysctl_str("kern.bootsessionuuid") or ""
+        self._thermal_token: int | None = self._register_thermal_notify()
+
+    def __del__(self) -> None:
+        tok = getattr(self, "_thermal_token", None)
+        if tok is not None:
+            try:
+                self._lib.notify_cancel(int(tok))
+            except Exception:
+                pass
+            self._thermal_token = None
 
     def _configure_lib(self) -> None:
         lib = self._lib
@@ -216,6 +226,35 @@ class DarwinTelemetry:
 
         lib.mach_timebase_info.argtypes = [ctypes.POINTER(_MachTimebaseInfo)]
         lib.mach_timebase_info.restype = ctypes.c_int
+
+        lib.notify_register_check.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+        lib.notify_register_check.restype = ctypes.c_uint32
+
+        lib.notify_get_state.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+        lib.notify_get_state.restype = ctypes.c_uint32
+
+        lib.notify_cancel.argtypes = [ctypes.c_int]
+        lib.notify_cancel.restype = ctypes.c_uint32
+
+    def _register_thermal_notify(self) -> int | None:
+        try:
+            tok = ctypes.c_int(0)
+            rc = self._lib.notify_register_check(b"com.apple.system.thermalpressurelevel", ctypes.byref(tok))
+            return int(tok.value) if rc == 0 else None
+        except Exception:
+            return None
+
+    def _thermal_state(self) -> ThermalState:
+        if self._thermal_token is None:
+            return ThermalState.UNKNOWN
+        try:
+            st = ctypes.c_uint64(0)
+            rc = self._lib.notify_get_state(self._thermal_token, ctypes.byref(st))
+            if rc != 0:
+                return ThermalState.UNKNOWN
+            return ThermalState.from_notify_level(int(st.value))
+        except Exception:
+            return ThermalState.UNKNOWN
 
     def _query_page_size(self) -> int:
         ps = ctypes.c_size_t(0)
@@ -341,6 +380,7 @@ class DarwinTelemetry:
         purgeable = int(vm.purgeable_count) * ps
 
         pressure = self._pressure_level()
+        thermal = self._thermal_state()
         mem_pct = self._sysctl_i32("kern.memorystatus_level")
         wired_mb = self._sysctl_u64("iogpu.wired_limit_mb") or 0
         swap_used = self._swap_used_bytes()
@@ -360,6 +400,7 @@ class DarwinTelemetry:
             compressions_total=int(vm.compressions),
             swapouts_total=int(vm.swapouts),
             pressure=pressure,
+            thermal=thermal,
             memorystatus_level_pct=mem_pct,
             iogpu_wired_limit_bytes=int(wired_mb) * 1024 * 1024 if wired_mb > 0 else 0,
             boot_session_uuid=self._boot_uuid,
