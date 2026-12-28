@@ -1,21 +1,25 @@
-"""Kernel-as-Witness dual-budget admission & cooperative reclaim engine.
+"""Kernel-as-Witness dual-budget admission & cooperative reclaim engine (v0.2 hardened).
 
-Core invariant (given truthful telemetry and declared peaks):
-  For every active process p:
-    B_p = ri_phys_footprint(p) when p's first open lease was granted
-    R_p = sum of reserved unified bytes across p's active leases
-    M_p = max(0, footprint_now(p) - B_p)       # materialized, kernel-measured
-    U_p = max(0, R_p - M_p)                    # promised, not yet materialized
-
-  Admit candidate (req_unified, req_gpu) iff:
-    used_unified + sum_p(U_p)     + req_unified + guard_unified <= unified_limit
-    wired_now    + sum_p(U_gpu_p) + req_gpu     + guard_gpu     <= gpu_wired_limit
-
-- Eliminates double-counting as allocations materialize in kernel telemetry.
-- Eliminates global drain-lock deadlocks.
-- Never frees unmaterialized promises on silent EOF while the process generation is still alive.
-- Fails closed on unavailable/stale telemetry or critical memory pressure.
-- Splits gpu_wired_limit into per-lease in-process allocator ceilings.
+Core invariants (verified against an independent accounting oracle):
+1. Coordinated sampling order (fixes sample-skew double-spend):
+   Active process footprints are sampled BEFORE host `used_unified` & `wired_bytes`.
+   Therefore any allocation counted as materialized in `M_g` is guaranteed to be
+   reflected in `used_unified`, so `used_unified + sum_g(U_g)` never dips below
+   true occupancy.
+2. Process-generation keyed accounting `(uid, pid, pidversion, start_abstime)`:
+   A reused PID can never inherit an earlier process's baseline or leases.
+3. Independent GPU wired accounting (CPU RAM never credits GPU wired budget):
+   When the first active GPU lease is granted, `W_0 = s.wired_bytes` is recorded.
+   While GPU leases remain active, `U_gpu = max(0, R_gpu - max(0, s.wired_bytes - W_0))`,
+   so `effective_gpu = s.wired_bytes + U_gpu = max(s.wired_bytes, W_0 + R_gpu)`.
+   Ordinary CPU RAM growth does not change `s.wired_bytes` and therefore can never
+   prematurely release GPU wired reservations.
+4. Conservative disconnect & fail-closed telemetry:
+   Distinguishes confirmed exit (`ESRCH` / generation mismatch) from inspection
+   errors (`EPERM`, kept conservatively). Multi-lease disconnects reconcile only
+   against the generation's aggregate reservation, never one lease at a time.
+5. Process-wide allocator ceilings sum all active leases for that process generation
+   so child leases never shrink a resident model's wired ceiling.
 """
 
 from __future__ import annotations
@@ -38,6 +42,12 @@ from .types import (
     ThermalState,
 )
 from .units import require_non_negative_int
+
+GenKey = tuple[int, int, int | None, int | None]
+
+
+def _gen_key(ident: ProcessIdentity) -> GenKey:
+    return (ident.uid, ident.pid, ident.pidversion, ident.start_abstime)
 
 
 @dataclass(frozen=True)
@@ -77,7 +87,10 @@ class SluiceEngine:
         self.epoch = epoch
         self._lock = threading.RLock()
         self._leases: dict[str, LeaseRecord] = {}
-        self._pid_baselines: dict[int, tuple[ProcessIdentity, int]] = {}
+        # Keyed by exact process generation (uid, pid, pidversion, start_abstime) -> baseline footprint
+        self._gen_baselines: dict[GenKey, int] = {}
+        # Host wired_bytes observed when active GPU leases transitioned from 0 -> >0
+        self._gpu_wired_baseline: int | None = None
         self._active_reclaims: dict[str, _ReclaimTracker] = {}
         self._started_ns = telemetry.now_ns()
         self._warming_until_ns = (
@@ -87,12 +100,13 @@ class SluiceEngine:
         )
         self._last_non_normal_pressure_ns: int = 0
         self._last_snapshot: TelemetrySnapshot | None = None
+        self._last_gen_footprints: dict[GenKey, int | None] = {}
         self._events: list[dict[str, Any]] = []
         self._grants_total = 0
         self._denials_total = 0
         self._reclaims_issued = 0
 
-    # --- Telemetry & State Helpers ---
+    # --- Coordinated Sampling & Accounting Helpers ---
 
     def _record_event(self, kind: str, **data: Any) -> None:
         ev = {"ts_ns": self.telemetry.now_ns(), "kind": kind, **data}
@@ -100,96 +114,153 @@ class SluiceEngine:
         if len(self._events) > 200:
             del self._events[: len(self._events) - 200]
 
-    def update_snapshot(self, snap: TelemetrySnapshot | None = None) -> TelemetrySnapshot:
-        """Refresh or ingest the latest telemetry snapshot."""
-        s = snap if snap is not None else self.telemetry.sample()
-        with self._lock:
-            self._last_snapshot = s
-            if s.ok and s.pressure in (PressureLevel.WARNING, PressureLevel.CRITICAL):
-                self._last_non_normal_pressure_ns = s.sampled_ns
-            return s
+    def _sample_coordinated_locked(self) -> tuple[TelemetrySnapshot, dict[GenKey, int | None]]:
+        """Sample active process footprints FIRST, then host VM telemetry immediately AFTER.
 
-    def _fresh_snapshot(self) -> TelemetrySnapshot:
-        now = self.telemetry.now_ns()
-        snap = self._last_snapshot
-        max_age_ns = self.budgets.max_telemetry_age_ms * 1_000_000
-        if snap is None or (now - snap.sampled_ns) > max_age_ns:
-            snap = self.update_snapshot()
-        return snap
+        This strict ordering guarantees `used_unified` incorporates any growth already
+        visible in `process_footprint`, preventing inter-sample double-spend.
+        """
+        active_gens: dict[GenKey, ProcessIdentity] = {}
+        for lease in self._leases.values():
+            gk = _gen_key(lease.identity)
+            active_gens[gk] = lease.identity
+
+        gen_fps: dict[GenKey, int | None] = {}
+        for gk, ident in active_gens.items():
+            fp, start_abs, err = self.telemetry.process_footprint(ident.pid)
+            if err is not None or fp is None:
+                gen_fps[gk] = None
+            elif ident.start_abstime is not None and start_abs is not None and start_abs != ident.start_abstime:
+                gen_fps[gk] = None  # PID was reused by a different generation
+            else:
+                gen_fps[gk] = fp
+
+        snap = self.telemetry.sample()
+        self._last_snapshot = snap
+        self._last_gen_footprints = gen_fps
+        if snap.ok and snap.pressure in (PressureLevel.WARNING, PressureLevel.CRITICAL):
+            self._last_non_normal_pressure_ns = snap.sampled_ns
+        return snap, gen_fps
+
+    def update_snapshot(self, snap: TelemetrySnapshot | None = None) -> TelemetrySnapshot:
+        """Refresh coordinated telemetry snapshot (ignores caller-supplied stale snapshots)."""
+        with self._lock:
+            if snap is not None:
+                # Only accept explicit snapshot when no active leases can skew against it
+                if not self._leases:
+                    self._last_snapshot = snap
+                    self._last_gen_footprints = {}
+                    if snap.ok and snap.pressure in (PressureLevel.WARNING, PressureLevel.CRITICAL):
+                        self._last_non_normal_pressure_ns = snap.sampled_ns
+                    return snap
+            s, _ = self._sample_coordinated_locked()
+            return s
 
     def is_warming(self, now_ns: int | None = None) -> bool:
         t = self.telemetry.now_ns() if now_ns is None else now_ns
         return t < self._warming_until_ns
 
-    def _reconcile_disconnected_locked(self, now_ns: int) -> None:
-        """Drop disconnected leases ONLY after kernel process exit or grace + reconciliation."""
+    def _alive_status(self, identity: ProcessIdentity) -> str:
+        if hasattr(self.telemetry, "process_alive_status"):
+            return str(self.telemetry.process_alive_status(identity))
+        return "alive" if self.telemetry.process_alive(identity) else "exited"
+
+    def _reconcile_disconnected_locked(self, now_ns: int, gen_fps: dict[GenKey, int | None]) -> None:
+        """Reconcile disconnected leases strictly per process generation."""
         grace_ns = int(self.budgets.disconnect_grace_s * 1_000_000_000)
+
+        # Group ALL leases by generation so we never delete multiple leases when only 1 materialized
+        by_gen: dict[GenKey, list[LeaseRecord]] = {}
+        for lease in self._leases.values():
+            by_gen.setdefault(_gen_key(lease.identity), []).append(lease)
+
         to_remove: list[str] = []
-        for lid, lease in self._leases.items():
-            if lease.disconnected_ns is None:
+        for gk, leases in by_gen.items():
+            disconn = [l for l in leases if l.disconnected_ns is not None]
+            if not disconn:
                 continue
-            if not self.telemetry.process_alive(lease.identity):
-                to_remove.append(lid)
-            elif (now_ns - lease.disconnected_ns) >= grace_ns:
-                # Process is still alive after silent disconnect: keep conservative charge
-                # only until it exits, OR if its footprint already absorbed its reservation.
-                fp, _, err = self.telemetry.process_footprint(lease.identity.pid)
-                if err is not None or fp is None:
-                    to_remove.append(lid)
-                else:
-                    base = self._pid_baselines.get(lease.identity.pid, (lease.identity, lease.baseline_footprint_bytes))[1]
-                    if max(0, fp - base) >= lease.unified_bytes:
-                        # Allocation is now reflected in kernel used_unified; safe to drop unmaterialized promise.
-                        to_remove.append(lid)
+            ident = leases[0].identity
+            status = self._alive_status(ident)
+            if status == "exited":
+                # Confirmed kernel exit -> all disconnected leases for this generation are gone
+                to_remove.extend(l.lease_id for l in disconn)
+                continue
+            if status == "unknown":
+                # Inspection error (e.g. EPERM) -> fail conservative, keep charges intact!
+                continue
+            # Process is confirmed alive: only retire disconnected leases if ALL leases for this
+            # generation are disconnected, past grace, AND aggregate materialized >= aggregate reserved.
+            if len(disconn) == len(leases) and all((now_ns - (l.disconnected_ns or now_ns)) >= grace_ns for l in disconn):
+                fp = gen_fps.get(gk)
+                if fp is not None:
+                    base = self._gen_baselines.get(gk, leases[0].baseline_footprint_bytes)
+                    mat = max(0, fp - base)
+                    total_res = sum(l.unified_bytes for l in leases)
+                    if mat >= total_res:
+                        to_remove.extend(l.lease_id for l in disconn)
+
         for lid in to_remove:
             removed = self._leases.pop(lid, None)
             self._active_reclaims.pop(lid, None)
             if removed is not None:
-                self._cleanup_pid_baseline_locked(removed.identity.pid)
+                self._cleanup_after_removal_locked(_gen_key(removed.identity))
                 self._record_event("reconciled_disconnect", lease_id=lid, pid=removed.identity.pid)
 
-    def _cleanup_pid_baseline_locked(self, pid: int) -> None:
-        if not any(l.identity.pid == pid for l in self._leases.values()):
-            self._pid_baselines.pop(pid, None)
+    def _cleanup_after_removal_locked(self, gk: GenKey) -> None:
+        if not any(_gen_key(l.identity) == gk for l in self._leases.values()):
+            self._gen_baselines.pop(gk, None)
+        if not any(l.current_gpu_limit_bytes > 0 for l in self._leases.values()):
+            self._gpu_wired_baseline = None
 
-    def _unmaterialized_locked(self) -> tuple[int, int, dict[int, int]]:
-        """Compute (sum_U_unified, sum_U_gpu, per_pid_materialized) using Kernel-as-Witness."""
-        by_pid: dict[int, list[LeaseRecord]] = {}
+    def _unmaterialized_locked(
+        self,
+        snap: TelemetrySnapshot,
+        gen_fps: dict[GenKey, int | None],
+    ) -> tuple[int, int]:
+        """Compute (sum_U_unified, sum_U_gpu) using coordinated snapshots.
+
+        - Unified: per-generation `max(0, R_unified - M_gen)` where `M_gen` was measured
+          strictly before `snap.used_unified_bytes`.
+        - GPU wired: independent of CPU footprint! Uses `max(0, R_gpu - max(0, snap.wired_bytes - W_0))`,
+          so ordinary CPU RAM allocation can never release GPU wired promises.
+        """
+        by_gen: dict[GenKey, list[LeaseRecord]] = {}
+        r_gpu_total = 0
         for lease in self._leases.values():
-            by_pid.setdefault(lease.identity.pid, []).append(lease)
+            by_gen.setdefault(_gen_key(lease.identity), []).append(lease)
+            r_gpu_total += lease.current_gpu_limit_bytes
 
         u_unified_total = 0
-        u_gpu_total = 0
-        mat_by_pid: dict[int, int] = {}
-
-        for pid, leases in by_pid.items():
+        for gk, leases in by_gen.items():
             r_unified = sum(l.unified_bytes for l in leases)
-            r_gpu = sum(l.current_gpu_limit_bytes for l in leases)
-            ident, base_fp = self._pid_baselines.get(pid, (leases[0].identity, leases[0].baseline_footprint_bytes))
-            fp, start_abstime, err = self.telemetry.process_footprint(pid)
-            if err is not None or fp is None:
-                # Process exited or unreadable: if dead and disconnected, reconcile drops it;
-                # if unreadable while connected, fail conservatively (assume 0 materialized).
-                m_p = 0
-            elif ident.start_abstime is not None and start_abstime is not None and start_abstime != ident.start_abstime:
-                # PID was reused by another process! Original process exited.
-                m_p = 0
+            base_fp = self._gen_baselines.get(gk, leases[0].baseline_footprint_bytes)
+            fp = gen_fps.get(gk)
+            if fp is None:
+                # Process unreadable or exited -> credit 0 materialized (stay conservative)
+                m_g = 0
             else:
-                m_p = max(0, fp - base_fp)
-            mat_by_pid[pid] = m_p
-            u_unified_total += max(0, r_unified - m_p)
-            # GPU wired memory is a subset of footprint; credit at most m_p conservatively.
-            u_gpu_total += max(0, r_gpu - min(m_p, r_gpu))
+                m_g = max(0, fp - base_fp)
+            u_unified_total += max(0, r_unified - m_g)
 
-        return u_unified_total, u_gpu_total, mat_by_pid
+        if r_gpu_total <= 0:
+            u_gpu_total = 0
+        else:
+            w0 = snap.wired_bytes if self._gpu_wired_baseline is None else self._gpu_wired_baseline
+            wired_growth = max(0, snap.wired_bytes - w0)
+            u_gpu_total = max(0, r_gpu_total - wired_growth)
 
-    def headroom(self, snap: TelemetrySnapshot | None = None) -> dict[str, Any]:
+        return u_unified_total, u_gpu_total
+
+    def headroom(self, *, refresh: bool = True) -> dict[str, Any]:
         """Compute current available unified & gpu_wired headroom."""
         with self._lock:
             now = self.telemetry.now_ns()
-            self._reconcile_disconnected_locked(now)
-            s = snap if snap is not None else self._fresh_snapshot()
-            u_uni, u_gpu, _ = self._unmaterialized_locked()
+            if refresh or self._last_snapshot is None:
+                s, gen_fps = self._sample_coordinated_locked()
+            else:
+                s, gen_fps = self._last_snapshot, self._last_gen_footprints
+            self._reconcile_disconnected_locked(now, gen_fps)
+            u_uni, u_gpu = self._unmaterialized_locked(s, gen_fps)
             uni_used_eff = s.used_unified_bytes + u_uni
             gpu_used_eff = s.wired_bytes + u_gpu
             uni_avail = max(0, self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes - uni_used_eff)
@@ -205,15 +276,18 @@ class SluiceEngine:
                 "unified_available_bytes": uni_avail,
                 "gpu_available_bytes": gpu_avail,
                 "pressure": s.pressure.label,
+                "thermal": s.thermal.label,
             }
 
-    def _compute_apply_ceilings(self, unified_bytes: int, gpu_bytes: int) -> dict[str, Any]:
-        """Derive per-lease in-process allocator ceilings for MLX & PyTorch MPS."""
+    def _compute_process_ceilings_locked(self, gk: GenKey) -> dict[str, Any]:
+        """Compute process-wide allocator ceilings as the sum across all active leases of `gk`."""
+        uni_sum = sum(l.unified_bytes for l in self._leases.values() if _gen_key(l.identity) == gk)
+        gpu_sum = sum(l.current_gpu_limit_bytes for l in self._leases.values() if _gen_key(l.identity) == gk)
         rec_max = max(1, self.budgets.gpu_wired_limit_bytes)
-        mps_frac = round(min(1.0, max(0.05, gpu_bytes / rec_max)), 4) if gpu_bytes > 0 else 0.0
+        mps_frac = round(min(1.0, max(0.0, gpu_sum / rec_max)), 4) if gpu_sum > 0 else 0.0
         return {
-            "mlx_wired_limit_bytes": gpu_bytes,
-            "mlx_memory_limit_bytes": unified_bytes,
+            "mlx_wired_limit_bytes": gpu_sum,
+            "mlx_memory_limit_bytes": uni_sum,
             "mps_memory_fraction": mps_frac,
         }
 
@@ -235,9 +309,8 @@ class SluiceEngine:
         reclaim_cost: int = 10,
         caps: tuple[str, ...] = (),
         parent_lease_id: str | None = None,
-        snap: TelemetrySnapshot | None = None,
     ) -> AdmissionOutcome:
-        """Attempt immediate non-blocking admission under both budgets."""
+        """Attempt immediate non-blocking admission under coordinated telemetry."""
         req_uni = require_non_negative_int(unified_bytes, name="unified_bytes")
         req_gpu = req_uni if gpu_bytes is None else require_non_negative_int(gpu_bytes, name="gpu_bytes")
         if req_gpu > req_uni:
@@ -248,12 +321,10 @@ class SluiceEngine:
             )
         is_preemptible = (priority <= Priority.BATCH) if preemptible is None else bool(preemptible)
         if priority == Priority.INTERACTIVE:
-            is_preemptible = False  # Interactive leases are never preempted
+            is_preemptible = False
 
         with self._lock:
             now = self.telemetry.now_ns()
-            self._reconcile_disconnected_locked(now)
-
             if self.is_warming(now):
                 rem_ms = max(100, int((self._warming_until_ns - now) / 1_000_000))
                 self._denials_total += 1
@@ -264,7 +335,10 @@ class SluiceEngine:
                     retry_after_ms=rem_ms,
                 )
 
-            s = snap if snap is not None else self._fresh_snapshot()
+            # Coordinated fresh sample (footprints -> host VM) eliminates inter-sample double-spend!
+            s, gen_fps = self._sample_coordinated_locked()
+            self._reconcile_disconnected_locked(now, gen_fps)
+
             if not s.ok:
                 self._denials_total += 1
                 return AdmissionOutcome(
@@ -274,7 +348,7 @@ class SluiceEngine:
                     retry_after_ms=1000,
                 )
 
-            # Pressure policy
+            # Memory pressure policy
             if s.pressure == PressureLevel.CRITICAL:
                 self._denials_total += 1
                 return AdmissionOutcome(
@@ -293,7 +367,6 @@ class SluiceEngine:
                     retry_after_ms=3000,
                     detail={"pressure": s.pressure.label},
                 )
-            # Stabilization hold for background after non-normal pressure clears
             recovery_ns = int(self.budgets.pressure_recovery_s * 1_000_000_000)
             if (
                 priority == Priority.BACKGROUND
@@ -309,8 +382,8 @@ class SluiceEngine:
                     retry_after_ms=rem_ms,
                 )
 
-            # Thermal policy: pause background at SERIOUS, batch at CRITICAL (interactive stays responsive)
-            if s.thermal >= ThermalState.SERIOUS and priority == Priority.BACKGROUND:
+            # Thermal policy: pause background at SERIOUS/UNKNOWN, batch at CRITICAL (interactive stays responsive)
+            if priority == Priority.BACKGROUND and (s.thermal == ThermalState.UNKNOWN or s.thermal >= ThermalState.SERIOUS):
                 self._denials_total += 1
                 return AdmissionOutcome(
                     granted=False,
@@ -319,7 +392,7 @@ class SluiceEngine:
                     retry_after_ms=5000,
                     detail={"thermal": s.thermal.label},
                 )
-            if s.thermal >= ThermalState.CRITICAL and priority == Priority.BATCH:
+            if priority == Priority.BATCH and s.thermal >= ThermalState.CRITICAL:
                 self._denials_total += 1
                 return AdmissionOutcome(
                     granted=False,
@@ -329,15 +402,40 @@ class SluiceEngine:
                     detail={"thermal": s.thermal.label},
                 )
 
-            # Validate hierarchical parent_lease_id (resident model handle owned by same conn + PID)
+            # Resolve exact caller process identity & baseline footprint
+            fp_caller, start_abs_caller, err_caller = self.telemetry.process_footprint(identity.pid)
+            if err_caller is not None or fp_caller is None:
+                self._denials_total += 1
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="telemetry_unavailable",
+                    error_message=f"Cannot read caller process footprint for pid {identity.pid}: {err_caller}",
+                    retry_after_ms=1000,
+                )
+            ident = ProcessIdentity(
+                uid=identity.uid,
+                pid=identity.pid,
+                pidversion=identity.pidversion,
+                start_abstime=identity.start_abstime if identity.start_abstime is not None else start_abs_caller,
+            )
+            gk = _gen_key(ident)
+
+            # Validate 1-level hierarchical parent_lease_id (must belong to same conn + process generation)
             if parent_lease_id is not None:
                 parent = self._leases.get(parent_lease_id)
-                if parent is None or parent.conn_id != conn_id or parent.identity.pid != identity.pid:
+                if parent is None or parent.conn_id != conn_id or _gen_key(parent.identity) != gk:
                     self._denials_total += 1
                     return AdmissionOutcome(
                         granted=False,
                         error_code="invalid_parent_lease",
-                        error_message="parent_lease_id must refer to an active lease owned by the same connection and PID",
+                        error_message="parent_lease_id must refer to an active lease owned by the same connection and process generation",
+                    )
+                if parent.parent_lease_id is not None:
+                    self._denials_total += 1
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="invalid_parent_lease",
+                        error_message="nested parent leases beyond one level are not permitted",
                     )
                 if parent.release_when_children_done:
                     self._denials_total += 1
@@ -348,7 +446,7 @@ class SluiceEngine:
                     )
 
             # Budget inequalities
-            u_uni, u_gpu, _ = self._unmaterialized_locked()
+            u_uni, u_gpu = self._unmaterialized_locked(s, gen_fps)
             uni_ceiling = self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes
             gpu_ceiling = self.budgets.gpu_wired_limit_bytes - self.budgets.guard_gpu_bytes
 
@@ -377,19 +475,10 @@ class SluiceEngine:
                     },
                 )
 
-            # Capture process baseline B_p if this is the first open lease for this PID
-            if identity.pid not in self._pid_baselines:
-                fp, start_abs, err = self.telemetry.process_footprint(identity.pid)
-                base_fp = fp if (err is None and fp is not None) else 0
-                ident = ProcessIdentity(
-                    uid=identity.uid,
-                    pid=identity.pid,
-                    pidversion=identity.pidversion,
-                    start_abstime=identity.start_abstime if identity.start_abstime is not None else start_abs,
-                )
-                self._pid_baselines[identity.pid] = (ident, base_fp)
-            else:
-                ident, base_fp = self._pid_baselines[identity.pid]
+            if gk not in self._gen_baselines:
+                self._gen_baselines[gk] = fp_caller
+            if req_gpu > 0 and self._gpu_wired_baseline is None:
+                self._gpu_wired_baseline = s.wired_bytes
 
             lease_id = f"L_{secrets.token_hex(8)}"
             reattach_token = secrets.token_hex(32)
@@ -409,7 +498,7 @@ class SluiceEngine:
                 reclaim_cost=max(0, int(reclaim_cost)),
                 caps=tuple(caps),
                 granted_ns=now,
-                baseline_footprint_bytes=base_fp,
+                baseline_footprint_bytes=self._gen_baselines[gk],
                 current_gpu_limit_bytes=req_gpu,
                 parent_lease_id=parent_lease_id,
             )
@@ -426,7 +515,7 @@ class SluiceEngine:
             return AdmissionOutcome(
                 granted=True,
                 lease=lease,
-                apply_ceilings=self._compute_apply_ceilings(req_uni, req_gpu),
+                apply_ceilings=self._compute_process_ceilings_locked(gk),
             )
 
     def reattach(
@@ -445,8 +534,9 @@ class SluiceEngine:
         preemptible: bool,
         killable: bool = False,
         caps: tuple[str, ...] = (),
+        parent_lease_id: str | None = None,
     ) -> AdmissionOutcome:
-        """Re-register an already-running lease during post-restart warming."""
+        """Re-register a running lease during post-restart warming with conservative baseline."""
         req_uni = require_non_negative_int(unified_bytes, name="unified_bytes")
         req_gpu = req_uni if gpu_bytes is None else require_non_negative_int(gpu_bytes, name="gpu_bytes")
         if not lease_id or len(reattach_token) < 32:
@@ -463,7 +553,7 @@ class SluiceEngine:
                 return AdmissionOutcome(
                     granted=True,
                     lease=existing,
-                    apply_ceilings=self._compute_apply_ceilings(existing.unified_bytes, existing.current_gpu_limit_bytes),
+                    apply_ceilings=self._compute_process_ceilings_locked(_gen_key(existing.identity)),
                 )
 
             if not self.is_warming(now):
@@ -473,16 +563,38 @@ class SluiceEngine:
                     error_message="reattach only accepted for unknown leases during warming window",
                 )
 
-            # During warming, kernel already reflects what's materialized; baseline = 0 so M_p = fp.
+            s, gen_fps = self._sample_coordinated_locked()
+            if not s.ok:
+                return AdmissionOutcome(granted=False, error_code="telemetry_unavailable", error_message="telemetry unavailable during reattach")
+
             fp, start_abs, err = self.telemetry.process_footprint(identity.pid)
+            if err is not None or fp is None:
+                return AdmissionOutcome(granted=False, error_code="telemetry_unavailable", error_message=f"cannot inspect pid {identity.pid}")
             ident = ProcessIdentity(
                 uid=identity.uid,
                 pid=identity.pid,
                 pidversion=identity.pidversion,
                 start_abstime=identity.start_abstime if identity.start_abstime is not None else start_abs,
             )
-            if identity.pid not in self._pid_baselines:
-                self._pid_baselines[identity.pid] = (ident, 0)
+            gk = _gen_key(ident)
+
+            # Enforce budgets on reattach too (never break Guarantee #1); use current `fp` as
+            # conservative baseline so pre-existing unrelated RAM is NEVER subtracted from the lease!
+            u_uni, u_gpu = self._unmaterialized_locked(s, gen_fps)
+            uni_ceiling = self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes
+            gpu_ceiling = self.budgets.gpu_wired_limit_bytes - self.budgets.guard_gpu_bytes
+            if s.used_unified_bytes + u_uni + req_uni > uni_ceiling or s.wired_bytes + u_gpu + req_gpu > gpu_ceiling:
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="insufficient_memory",
+                    error_message="reattach exceeds configured machine ceiling",
+                )
+
+            if gk not in self._gen_baselines:
+                self._gen_baselines[gk] = fp
+            if req_gpu > 0 and self._gpu_wired_baseline is None:
+                self._gpu_wired_baseline = s.wired_bytes
+
             lease = LeaseRecord(
                 lease_id=lease_id,
                 reattach_token=reattach_token,
@@ -499,8 +611,9 @@ class SluiceEngine:
                 reclaim_cost=10,
                 caps=tuple(caps),
                 granted_ns=now,
-                baseline_footprint_bytes=0 if (err is None and fp is not None) else 0,
+                baseline_footprint_bytes=self._gen_baselines[gk],
                 current_gpu_limit_bytes=req_gpu,
+                parent_lease_id=parent_lease_id,
                 reattach_only=True,
             )
             self._leases[lease_id] = lease
@@ -508,43 +621,56 @@ class SluiceEngine:
             return AdmissionOutcome(
                 granted=True,
                 lease=lease,
-                apply_ceilings=self._compute_apply_ceilings(req_uni, req_gpu),
+                apply_ceilings=self._compute_process_ceilings_locked(gk),
             )
 
-    def release(self, *, conn_id: str, lease_id: str) -> bool:
-        """Voluntary release by the owning connection.
-
-        If this lease is a resident-model parent with active child request leases,
-        defer parent removal until the last child releases so weight charges never
-        vanish underneath active streams.
-        """
+    def release(self, *, conn_id: str, lease_id: str) -> tuple[bool, dict[str, Any]]:
+        """Voluntary release by the owning connection; returns (ok, updated_process_ceilings)."""
         with self._lock:
             lease = self._leases.get(lease_id)
             if lease is None or lease.conn_id != conn_id:
-                return False
+                return False, {}
+            gk = _gen_key(lease.identity)
             active_children = [l for l in self._leases.values() if l.parent_lease_id == lease_id]
             if active_children:
                 lease.release_when_children_done = True
                 self._record_event("parent_release_deferred", lease_id=lease_id, active_children=len(active_children))
-                return True
+                return True, self._compute_process_ceilings_locked(gk)
+
             parent_id = lease.parent_lease_id
             self._leases.pop(lease_id, None)
             self._active_reclaims.pop(lease_id, None)
-            self._cleanup_pid_baseline_locked(lease.identity.pid)
             self._record_event("released", lease_id=lease_id, client=lease.client_name)
-            # If this was the last child of a deferred parent, release the parent now.
-            if parent_id is not None:
+
+            # Retire drained ancestor chain if this was the last child
+            while parent_id is not None:
                 parent = self._leases.get(parent_id)
-                if parent is not None and parent.release_when_children_done:
-                    if not any(l.parent_lease_id == parent_id for l in self._leases.values()):
-                        self._leases.pop(parent_id, None)
-                        self._active_reclaims.pop(parent_id, None)
-                        self._cleanup_pid_baseline_locked(parent.identity.pid)
-                        self._record_event("released_deferred_parent", lease_id=parent_id)
+                if parent is None or not parent.release_when_children_done:
+                    break
+                if any(l.parent_lease_id == parent_id for l in self._leases.values()):
+                    break
+                next_parent = parent.parent_lease_id
+                self._leases.pop(parent_id, None)
+                self._active_reclaims.pop(parent_id, None)
+                self._record_event("released_deferred_parent", lease_id=parent_id)
+                parent_id = next_parent
+
+            self._cleanup_after_removal_locked(gk)
+            return True, self._compute_process_ceilings_locked(gk)
+
+    def force_release(self, lease_id: str) -> bool:
+        """Operator escape hatch for stale/disconnected leases (same-UID CLI)."""
+        with self._lock:
+            lease = self._leases.pop(lease_id, None)
+            if lease is None:
+                return False
+            self._active_reclaims.pop(lease_id, None)
+            self._cleanup_after_removal_locked(_gen_key(lease.identity))
+            self._record_event("force_released", lease_id=lease_id, pid=lease.identity.pid)
             return True
 
     def on_disconnect(self, conn_id: str) -> int:
-        """Handle unexpected socket EOF conservatively (verify process exit before freeing U_p)."""
+        """Handle unexpected socket EOF conservatively (only drop on confirmed ESRCH/generation exit)."""
         with self._lock:
             now = self.telemetry.now_ns()
             affected = 0
@@ -552,10 +678,10 @@ class SluiceEngine:
                 if lease.conn_id != conn_id:
                     continue
                 affected += 1
-                if not self.telemetry.process_alive(lease.identity):
+                if self._alive_status(lease.identity) == "exited":
                     self._leases.pop(lease.lease_id, None)
                     self._active_reclaims.pop(lease.lease_id, None)
-                    self._cleanup_pid_baseline_locked(lease.identity.pid)
+                    self._cleanup_after_removal_locked(_gen_key(lease.identity))
                     self._record_event("exited_on_disconnect", lease_id=lease.lease_id, pid=lease.identity.pid)
                 else:
                     lease.disconnected_ns = now
@@ -563,6 +689,11 @@ class SluiceEngine:
             return affected
 
     # --- Cooperative Reclaim Planner ---
+
+    def reset_reclaim_trackers(self) -> None:
+        """Clear finished reclaim escalation trackers once waiting queue drains (allows future reclaims)."""
+        with self._lock:
+            self._active_reclaims.clear()
 
     def plan_reclaim(
         self,
@@ -572,7 +703,7 @@ class SluiceEngine:
         need_gpu_bytes: int,
         reason: str = "higher_priority_waiter",
     ) -> list[ReclaimCommand]:
-        """Select lower-priority victims and emit the next escalation step."""
+        """Select just enough lower-priority victims to cover the deficit and emit next escalation step."""
         with self._lock:
             now = self.telemetry.now_ns()
             hold_ns = int(self.budgets.anti_thrash_hold_s * 1_000_000_000)
@@ -581,24 +712,25 @@ class SluiceEngine:
             for lease in self._leases.values():
                 if lease.disconnected_ns is not None:
                     continue
-                if lease.priority >= requester_priority:
-                    continue
-                if lease.priority == Priority.INTERACTIVE:
+                if lease.priority >= requester_priority or lease.priority == Priority.INTERACTIVE:
                     continue
                 if not lease.preemptible and not lease.killable:
                     continue
                 tracker = self._active_reclaims.get(lease.lease_id)
                 if tracker is not None and now < tracker.deadline_ns and not tracker.acknowledged:
-                    continue  # Give current step until its deadline
+                    continue
                 if tracker is None and lease.last_reclaim_ns > 0 and (now - lease.last_reclaim_ns) < hold_ns:
-                    continue  # Anti-thrash hold window
+                    continue
                 candidates.append(lease)
 
-            # Sort victims: lowest priority, lowest reclaim_cost, largest bytes
             candidates.sort(key=lambda l: (int(l.priority), l.reclaim_cost, -(l.unified_bytes + l.current_gpu_limit_bytes)))
 
             cmds: list[ReclaimCommand] = []
+            covered_uni = 0
+            covered_gpu = 0
             for victim in candidates:
+                if cmds and covered_uni >= need_unified_bytes and covered_gpu >= need_gpu_bytes:
+                    break
                 tracker = self._active_reclaims.get(victim.lease_id)
                 next_level = self._next_reclaim_level(victim, tracker, need_unified_bytes, need_gpu_bytes)
                 if next_level is None:
@@ -636,6 +768,8 @@ class SluiceEngine:
                 victim.last_reclaim_ns = now
                 victim.reclaim_count += 1
                 self._reclaims_issued += 1
+                covered_uni += victim.unified_bytes
+                covered_gpu += victim.current_gpu_limit_bytes
                 self._record_event(
                     "reclaim_issued",
                     lease_id=victim.lease_id,
@@ -662,7 +796,7 @@ class SluiceEngine:
             ladder.append(ReclaimLevel.UNWIRE)
         if "shed" in caps:
             ladder.append(ReclaimLevel.SHED)
-        if "yield" in caps or victim.preemptible:
+        if "yield" in caps or (victim.preemptible and not victim.killable):
             ladder.append(ReclaimLevel.YIELD)
         if victim.killable:
             ladder.append(ReclaimLevel.EVICT)
@@ -688,16 +822,21 @@ class SluiceEngine:
         freed_est_bytes: int = 0,
         new_gpu_limit_bytes: int | None = None,
     ) -> bool:
-        """Record client reclaim acknowledgement (never credits memory without telemetry)."""
+        """Record client reclaim acknowledgement. Only lowers GPU ceiling on matching status='done' UNWIRE."""
         with self._lock:
             lease = self._leases.get(lease_id)
             if lease is None or lease.conn_id != conn_id:
                 return False
             tracker = self._active_reclaims.get(lease_id)
-            if tracker is not None:
+            if tracker is not None and tracker.level.value == level:
                 tracker.acknowledged = True
-            if level == ReclaimLevel.UNWIRE.value and new_gpu_limit_bytes is not None:
-                # Only reduce GPU ceiling; never allow a reclaim reply to raise it.
+            if (
+                status == "done"
+                and level == ReclaimLevel.UNWIRE.value
+                and tracker is not None
+                and tracker.level == ReclaimLevel.UNWIRE
+                and new_gpu_limit_bytes is not None
+            ):
                 lease.current_gpu_limit_bytes = min(lease.current_gpu_limit_bytes, max(0, int(new_gpu_limit_bytes)))
             self._record_event(
                 "reclaim_ack",
@@ -710,17 +849,35 @@ class SluiceEngine:
 
     # --- Inspection ---
 
-    def status(self, *, conn_id: str | None = None, include_all_leases: bool = False) -> dict[str, Any]:
+    def status(self, *, conn_id: str | None = None, include_all_leases: bool = False, max_leases: int = 100) -> dict[str, Any]:
         with self._lock:
             now = self.telemetry.now_ns()
-            self._reconcile_disconnected_locked(now)
-            snap = self._fresh_snapshot()
-            hr = self.headroom(snap)
+            snap, gen_fps = self._sample_coordinated_locked()
+            self._reconcile_disconnected_locked(now, gen_fps)
+            u_uni, u_gpu = self._unmaterialized_locked(snap, gen_fps)
+            uni_used_eff = snap.used_unified_bytes + u_uni
+            gpu_used_eff = snap.wired_bytes + u_gpu
+            hr = {
+                "ok": snap.ok,
+                "used_unified_bytes": snap.used_unified_bytes,
+                "wired_bytes": snap.wired_bytes,
+                "unmaterialized_unified_bytes": u_uni,
+                "unmaterialized_gpu_bytes": u_gpu,
+                "effective_unified_bytes": uni_used_eff,
+                "effective_gpu_bytes": gpu_used_eff,
+                "unified_available_bytes": max(0, self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes - uni_used_eff),
+                "gpu_available_bytes": max(0, self.budgets.gpu_wired_limit_bytes - self.budgets.guard_gpu_bytes - gpu_used_eff),
+                "pressure": snap.pressure.label,
+                "thermal": snap.thermal.label,
+            }
 
-            leases_out = []
-            for lease in self._leases.values():
-                if include_all_leases or (conn_id is not None and lease.conn_id == conn_id):
-                    leases_out.append(lease.public_summary(include_id=True))
+            all_matching = [
+                lease.public_summary(include_id=True)
+                for lease in self._leases.values()
+                if include_all_leases or (conn_id is not None and lease.conn_id == conn_id)
+            ]
+            truncated = len(all_matching) > max_leases
+            leases_out = all_matching[:max_leases]
 
             return {
                 "epoch": self.epoch,
@@ -730,6 +887,7 @@ class SluiceEngine:
                 "headroom": hr,
                 "active_lease_count": len(self._leases),
                 "leases": leases_out,
+                "leases_truncated": truncated,
                 "stats": {
                     "grants_total": self._grants_total,
                     "denials_total": self._denials_total,

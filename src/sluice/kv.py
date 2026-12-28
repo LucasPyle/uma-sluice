@@ -69,7 +69,7 @@ def estimate_kv_from_config(
     kv_dtype: str = "bf16",
     group_size: int = 64,
     page_block_tokens: int = 256,
-    mla_mode: str = "compressed",
+    mla_mode: str = "decompressed",
     overhead_fraction: float = 0.15,
     restore_staging_multiplier: float = 1.0,
 ) -> KVEstimate:
@@ -148,7 +148,9 @@ def estimate_kv_from_config(
     if num_kv_heads <= 0 or head_dim <= 0:
         raise ValueError("config missing num_key_value_heads / head_dim (or hidden_size + num_attention_heads)")
 
-    sliding_window = cfg.get("sliding_window")
+    use_swa = cfg.get("use_sliding_window", True)
+    sliding_window = cfg.get("sliding_window") if use_swa is not False else None
+    sliding_window_pattern = cfg.get("sliding_window_pattern")
     layer_types = cfg.get("layer_types")
     full_attn_interval = cfg.get("full_attention_interval")
 
@@ -159,14 +161,20 @@ def estimate_kv_from_config(
     if isinstance(layer_types, list) and len(layer_types) == num_layers:
         for lt in layer_types:
             s = str(lt).lower()
-            if "sliding" in s or "local" in s:
+            if ("sliding" in s or "local" in s) and sliding_window:
                 swa_layers += 1
             elif any(k in s for k in ("linear", "mamba", "ssm", "recurrent", "deltanet", "gated_delta")):
                 recurrent_layers += 1
             else:
                 full_layers += 1
+    elif isinstance(sliding_window_pattern, int) and sliding_window_pattern > 1 and sliding_window:
+        # Gemma 3 style: 1 global full-attention layer every N layers, rest SWA
+        for idx in range(num_layers):
+            if (idx + 1) % sliding_window_pattern == 0:
+                full_layers += 1
+            else:
+                swa_layers += 1
     elif isinstance(full_attn_interval, int) and full_attn_interval > 1:
-        # e.g. Qwen3-Next / Gemma-style periodic full attention
         for idx in range(num_layers):
             if (idx + 1) % full_attn_interval == 0:
                 full_layers += 1

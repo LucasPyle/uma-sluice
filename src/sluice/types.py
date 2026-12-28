@@ -65,23 +65,27 @@ class PressureLevel(IntEnum):
 
 
 class ThermalState(IntEnum):
-    """macOS Apple Silicon thermal pressure state (com.apple.system.thermalpressurelevel)."""
+    """macOS Apple Silicon thermal pressure state (libkern/OSThermalNotification.h).
+
+    On macOS, `com.apple.system.thermalpressurelevel` reports sequential integer levels:
+      0 = Nominal, 1 = Moderate (Fair), 2 = Heavy (Serious), 3 = Trapping (Critical), 4 = Sleeping (Critical).
+    """
 
     UNKNOWN = -1
     NOMINAL = 0
-    FAIR = 10
-    SERIOUS = 20
-    CRITICAL = 30
+    FAIR = 1
+    SERIOUS = 2
+    CRITICAL = 3
 
     @classmethod
     def from_notify_level(cls, raw: int) -> ThermalState:
-        if raw < 0:
+        if raw < 0 or raw > 4:
             return cls.UNKNOWN
-        if raw >= 30:
+        if raw >= 3:
             return cls.CRITICAL
-        if raw >= 20:
+        if raw == 2:
             return cls.SERIOUS
-        if raw >= 10:
+        if raw == 1:
             return cls.FAIR
         return cls.NOMINAL
 
@@ -209,17 +213,20 @@ class Budgets:
         unified = unified_limit_bytes if unified_limit_bytes is not None else default_unified
         unified = min(unified, mem)
 
-        # Default macOS GPU wired ceiling is ~75% of RAM (or explicit iogpu.wired_limit_mb).
+        # Default macOS GPU wired ceiling is ~72% of RAM (or explicit iogpu.wired_limit_mb).
         if gpu_wired_limit_bytes is not None:
-            gpu_limit = gpu_wired_limit_bytes
+            gpu_limit = require_non_negative_int(gpu_wired_limit_bytes, name="gpu_wired_limit_bytes")
+            if gpu_limit <= 0 or gpu_limit > unified:
+                raise ValueError("gpu_wired_limit_bytes must be in (0, unified_limit_bytes]")
         elif iogpu_wired_limit_bytes > 0:
-            gpu_limit = min(iogpu_wired_limit_bytes, unified)
+            gpu_limit = max(1, min(iogpu_wired_limit_bytes, unified))
         else:
-            gpu_limit = min(int(mem * 0.72), unified)
-        gpu_limit = max(1 * GIB, min(gpu_limit, unified))
+            gpu_limit = max(1, min(int(mem * 0.72), unified))
 
         g_uni = guard_unified_bytes if guard_unified_bytes is not None else min(4 * GIB, max(1 * GIB, mem // 32))
         g_gpu = guard_gpu_bytes if guard_gpu_bytes is not None else min(2 * GIB, max(512 * 1024**2, mem // 64))
+        g_uni = min(g_uni, max(0, unified - 1))
+        g_gpu = min(g_gpu, max(0, gpu_limit - 1))
         return cls(
             memsize_bytes=mem,
             unified_limit_bytes=unified,

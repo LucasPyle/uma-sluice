@@ -1,152 +1,154 @@
 {
   "mode": "metal",
+  "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
   "mlx_version": "0.32.5",
   "machine_ram_bytes": 137438953472,
   "controlled_headroom_bytes": 3811783475,
   "workers": {
     "fg": {
       "role": "fg-llm",
-      "pid": 28578,
-      "ttft_ms": 321.62,
+      "pid": 40885,
+      "ttft_ms": 941.36,
       "yields": 0,
       "steps": 5
     },
     "batch": {
       "role": "batch-img",
-      "pid": 28575,
-      "ttft_ms": 0.29,
+      "pid": 40882,
+      "ttft_ms": 0.39,
       "yields": 1,
       "steps": 10
     },
     "bg": {
       "role": "bg-embed",
-      "pid": 28574,
-      "ttft_ms": 0.24,
+      "pid": 40881,
+      "ttft_ms": 0.43,
       "yields": 1,
       "steps": 12
     }
   },
   "broker_stats": {
     "grants_total": 5,
-    "denials_total": 20,
+    "denials_total": 66,
     "reclaims_issued": 6
   },
   "recent_events": [
     {
-      "ts_ns": 404011233550041,
+      "ts_ns": 406145115380375,
       "kind": "reclaim_ack",
-      "lease_id": "L_1336929b5816b2b8",
+      "lease_id": "L_26f6d407db484715",
       "level": "trim",
       "status": "done",
       "freed_est_bytes": 4100
     },
     {
-      "ts_ns": 404011233696083,
+      "ts_ns": 406145115593583,
       "kind": "reclaim_issued",
-      "lease_id": "L_1336929b5816b2b8",
+      "lease_id": "L_a52ea192ec061258",
       "client": "bg-embed",
       "level": "unwire",
-      "need_unified_bytes": 1374276813,
-      "need_gpu_bytes": 1299614925
+      "need_unified_bytes": 1384139981,
+      "need_gpu_bytes": 1309297869
     },
     {
-      "ts_ns": 404011233706750,
+      "ts_ns": 406145115598416,
       "kind": "reclaim_issued",
-      "lease_id": "L_c2dc634c9176f112",
+      "lease_id": "L_26f6d407db484715",
       "client": "batch-img",
       "level": "unwire",
-      "need_unified_bytes": 1374276813,
-      "need_gpu_bytes": 1299614925
+      "need_unified_bytes": 1384139981,
+      "need_gpu_bytes": 1309297869
     },
     {
-      "ts_ns": 404011234079458,
+      "ts_ns": 406145115809166,
       "kind": "reclaim_ack",
-      "lease_id": "L_1336929b5816b2b8",
+      "lease_id": "L_a52ea192ec061258",
       "level": "unwire",
       "status": "done",
       "freed_est_bytes": 0
     },
     {
-      "ts_ns": 404011234154250,
-      "kind": "reclaim_issued",
-      "lease_id": "L_1336929b5816b2b8",
-      "client": "bg-embed",
-      "level": "yield",
-      "need_unified_bytes": 1374276813,
-      "need_gpu_bytes": 1299614925
-    },
-    {
-      "ts_ns": 404011234188250,
+      "ts_ns": 406145115931500,
       "kind": "reclaim_ack",
-      "lease_id": "L_c2dc634c9176f112",
+      "lease_id": "L_26f6d407db484715",
       "level": "unwire",
       "status": "done",
       "freed_est_bytes": 0
     },
     {
-      "ts_ns": 404011234283000,
+      "ts_ns": 406145116096041,
       "kind": "reclaim_issued",
-      "lease_id": "L_c2dc634c9176f112",
-      "client": "batch-img",
+      "lease_id": "L_a52ea192ec061258",
+      "client": "bg-embed",
       "level": "yield",
-      "need_unified_bytes": 1374276813,
-      "need_gpu_bytes": 1299614925
+      "need_unified_bytes": 1384139981,
+      "need_gpu_bytes": 1309297869
     },
     {
-      "ts_ns": 404011295348208,
+      "ts_ns": 406145116099583,
+      "kind": "reclaim_issued",
+      "lease_id": "L_26f6d407db484715",
+      "client": "batch-img",
+      "level": "yield",
+      "need_unified_bytes": 1384139981,
+      "need_gpu_bytes": 1309297869
+    },
+    {
+      "ts_ns": 406145144125833,
       "kind": "released",
-      "lease_id": "L_1336929b5816b2b8",
+      "lease_id": "L_a52ea192ec061258",
       "client": "bg-embed"
     },
     {
-      "ts_ns": 404011310921333,
+      "ts_ns": 406145152302333,
       "kind": "released",
-      "lease_id": "L_c2dc634c9176f112",
+      "lease_id": "L_26f6d407db484715",
       "client": "batch-img"
     },
     {
-      "ts_ns": 404011554198666,
+      "ts_ns": 406146055501166,
       "kind": "granted",
-      "lease_id": "L_6ce9125b28c970ac",
+      "lease_id": "L_6fbc1b8e91768a19",
       "client": "fg-llm",
       "priority": "interactive",
       "unified_bytes": 2147483648,
       "gpu_bytes": 2147483648
     },
     {
-      "ts_ns": 404011656849541,
+      "ts_ns": 406146539342041,
+      "kind": "released",
+      "lease_id": "L_6fbc1b8e91768a19",
+      "client": "fg-llm"
+    },
+    {
+      "ts_ns": 406147066351708,
       "kind": "granted",
-      "lease_id": "L_d4b23ebb3c77c220",
+      "lease_id": "L_2202fac8382edb33",
       "client": "batch-img",
       "priority": "batch",
       "unified_bytes": 1610612736,
       "gpu_bytes": 1610612736
     },
     {
-      "ts_ns": 404011657037541,
+      "ts_ns": 406147066448541,
       "kind": "granted",
-      "lease_id": "L_8bc3d8a0283527b8",
+      "lease_id": "L_1700af4dc412735a",
       "client": "bg-embed",
       "priority": "background",
       "unified_bytes": 1073741824,
       "gpu_bytes": 1073741824
     },
     {
-      "ts_ns": 404011951337041,
+      "ts_ns": 406147362443083,
       "kind": "released",
-      "lease_id": "L_d4b23ebb3c77c220",
+      "lease_id": "L_2202fac8382edb33",
       "client": "batch-img"
     },
     {
-      "ts_ns": 404012083572958,
+      "ts_ns": 406147519584750,
       "kind": "released",
-      "lease_id": "L_6ce9125b28c970ac",
-      "client": "fg-llm"
-    },
-    {
-      "ts_ns": 404012101018166,
-      "kind": "released",
-      "lease_id": "L_8bc3d8a0283527b8",
+      "lease_id": "L_1700af4dc412735a",
       "client": "bg-embed"
     }
   ]

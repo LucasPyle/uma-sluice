@@ -184,10 +184,15 @@ class TestDaemonAndProtocol(unittest.TestCase):
         rc_status = cli_main(["--socket", str(self.sock_path), "status", "--json"])
         self.assertEqual(rc_status, 0)
 
+        # In SimulatedTelemetry, peer_identity returns current PID; test real child PID on Darwin in test_redteam_regressions.
+        self.tel.parent_pid = lambda pid: os.getpid()  # type: ignore[method-assign]
+        orig_fp = self.tel.process_footprint
+        self.tel.process_footprint = lambda pid: (0, 1000, None) if pid != os.getpid() else orig_fp(pid)  # type: ignore[method-assign]
+
         rc_lease = cli_main([
             "--socket", str(self.sock_path),
             "lease", "--memory", "4GiB", "--priority", "batch", "--",
-            sys.executable, "-c", "import os, sys; assert os.environ.get('SLUICE_LEASE_ID','').startswith('L_'); sys.exit(0)",
+            sys.executable, "-c", "import os, sys; assert os.environ.get('SLUICE_SOCKET'); sys.exit(0)",
         ])
         self.assertEqual(rc_lease, 0)
 

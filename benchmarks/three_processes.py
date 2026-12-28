@@ -87,11 +87,12 @@ def run_sim_arm(arm: str) -> ArmResult:
             if cur > budget:
                 overruns += 1
 
+    # Normalized work across ALL 3 arms: 6 interactive bursts + 12 batch steps + 20 background steps!
     if arm == "uncoordinated":
         def bg_fn() -> None:
             nonlocal bg_steps
             live_bytes["bg"] = bg_bytes
-            while not stop_bg.is_set():
+            for _ in range(20):
                 record_usage()
                 time.sleep(0.03)
                 bg_steps += 1
@@ -120,16 +121,15 @@ def run_sim_arm(arm: str) -> ArmResult:
             live_bytes["fg"] = 0
             fg_done += 1
         ti.join()
-        stop_bg.set()
         tb.join()
 
     elif arm == "global_mutex":
-        # Strawman-free baseline: safe global lock serializes everything (zero overlap!)
+        # Strawman-free baseline: safe global lock serializes everything for the EXACT same workload
         mutex = threading.Lock()
 
         def bg_fn() -> None:
             nonlocal bg_steps
-            while not stop_bg.is_set():
+            for _ in range(20):
                 with mutex:
                     live_bytes["bg"] = bg_bytes
                     record_usage()
@@ -162,11 +162,10 @@ def run_sim_arm(arm: str) -> ArmResult:
                 live_bytes["fg"] = 0
                 fg_done += 1
         ti.join()
-        stop_bg.set()
         tb.join()
 
     elif arm == "sluice":
-        # Real Sluice daemon + 3 independent clients over Unix socket!
+        # Real Sluice daemon + 3 independent clients over Unix socket for the EXACT same workload!
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="bench_") as td:
             sock = Path(td) / "broker.sock"
             tel = SimulatedTelemetry(memsize_bytes=64 * GIB, base_used_bytes=0, base_wired_bytes=0)
@@ -179,7 +178,7 @@ def run_sim_arm(arm: str) -> ArmResult:
                 guard_gpu_bytes=0,
                 anti_thrash_hold_s=0.02,
             )
-            daemon = SluiceDaemon(socket_path=sock, telemetry=tel, budgets=budgets, sampler_hz=40.0)
+            daemon = SluiceDaemon(socket_path=sock, telemetry=tel, budgets=budgets, sampler_hz=40.0, start_warming=False)
             daemon.start()
             try:
                 def bg_fn() -> None:
@@ -187,7 +186,7 @@ def run_sim_arm(arm: str) -> ArmResult:
                     with Broker.connect(sock, client_name="bg-embed", caps=("trim", "unwire", "yield")) as b:
                         with b.lease(memory=bg_bytes, gpu=bg_bytes, priority="background", preemptible=True, wait=5.0) as l:
                             live_bytes["bg"] = bg_bytes
-                            while not stop_bg.is_set():
+                            for _ in range(20):
                                 if l.yield_requested:
                                     live_bytes["bg"] = 0
                                     l.checkpoint(backoff_s=0.05, wait=5.0)
@@ -228,7 +227,6 @@ def run_sim_arm(arm: str) -> ArmResult:
                             live_bytes["fg"] = 0
                             fg_done += 1
                 ti.join()
-                stop_bg.set()
                 tb.join()
                 reclaims = daemon.engine.status()["stats"]["reclaims_issued"]
             finally:
@@ -351,8 +349,12 @@ print(json.dumps({"role": role, "pid": os.getpid(), "ttft_ms": round(ttft_ms, 2)
                 results[name] = json.loads(out.strip().splitlines()[-1])
 
             st = daemon.engine.status(include_all_leases=True)
+            import platform as _plat
+
             return {
                 "mode": "metal",
+                "platform": _plat.platform(),
+                "machine": _plat.machine(),
                 "mlx_version": mx.__version__,
                 "machine_ram_bytes": base_snap.memsize_bytes,
                 "controlled_headroom_bytes": int(3.55 * GIB),
@@ -373,13 +375,17 @@ def main() -> int:
     if args.mode == "sim":
         arms = [asdict(run_sim_arm(a)) for a in ("uncoordinated", "global_mutex", "sluice")]
         payload: dict[str, Any] = {"mode": "sim", "arms": arms}
-        print(f"{'ARM':<16} {'PEAK GiB':>9} {'OVERRUNS':>9} {'FG TTFT p50':>12} {'BG STEPS':>9} {'RECLAIMS':>9} {'WALL s':>8}")
+        print(f"{'ARM':<16} {'PEAK GiB':>9} {'OVERRUNS':>9} {'ADMIT p50':>10} {'ADMIT p95':>10} {'BG':>4} {'BATCH':>6} {'RECLAIMS':>9} {'WALL s':>8}")
         for r in arms:
             print(
                 f"{r['arm']:<16} {r['peak_combined_bytes']/GIB:>9.1f} {r['budget_overruns']:>9} "
-                f"{r['interactive_ttft_ms_p50']:>10.1f}ms {r['background_steps_completed']:>9} "
-                f"{r['reclaims_issued']:>9} {r['wall_time_s']:>8.2f}"
+                f"{r['interactive_ttft_ms_p50']:>8.1f}ms {r['interactive_ttft_ms_p95']:>8.1f}ms {r['background_steps_completed']:>4} "
+                f"{r['batch_steps_completed']:>6} {r['reclaims_issued']:>9} {r['wall_time_s']:>8.2f}"
             )
+        sluice_arm = [a for a in arms if a["arm"] == "sluice"][0]
+        if sluice_arm["budget_overruns"] != 0:
+            print("FAIL: sluice arm recorded budget overruns", file=sys.stderr)
+            return 1
     else:
         payload = run_metal_real_demo()
         print(json.dumps(payload, indent=2))

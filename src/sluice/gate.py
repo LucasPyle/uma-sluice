@@ -1,29 +1,31 @@
-"""Stdlib-only OpenAI & Anthropic reverse-proxy admission gate (`sluice gate`).
+"""Stdlib-only OpenAI & Anthropic reverse-proxy admission gate (`sluice gate`, v0.2 hardened).
 
-Sits in front of local inference servers (`mlx_lm.server`, `oMLX`, `Ollama`, `llama-server`)
-so any existing client (Cursor, Claude Code, Open WebUI, OpenAI/Anthropic Python SDKs)
-automatically participates in Sluice unified/GPU admission without code changes:
-
-- Prices each request (declared envelope or config.json/calibrated KV + max_tokens).
-- Acquires a Sluice lease (triggering cooperative trim/unwire/shed/yield on background work).
-- Holds the lease across the full SSE streaming response lifetime and releases on finish or disconnect.
-- Returns RFC 9110 `HTTP 503 Service Unavailable` + `Retry-After` + `retry-after-ms` with
-  native OpenAI or Anthropic error JSON instead of letting the upstream abort on Metal OOM.
-- Optionally enforces PrefixWall v2 (`PrivacyMode.PRINCIPAL` / `STATELESS`).
+Hardening guarantees:
+- True incremental SSE streaming via `HTTPResponse.read1(65536)` (zero 4 KiB token buffering).
+- Rejects `Transfer-Encoding` on incoming requests (`HTTP 501` + `Connection: close`) and closes
+  connections on early error responses to prevent request smuggling.
+- Enforces DNS-rebinding protection (validates loopback `Host` header when bound to loopback).
+- Tracks committed headers so mid-stream upstream errors never inject a second HTTP response.
+- In non-`shared` privacy modes: normalizes & percent-decodes paths, rejects non-gated paths
+  with `HTTP 403`, strips `X-Sluice-Principal`, and authenticates principals strictly via
+  `principal_tokens` or HMAC of `Authorization: Bearer <token>` (never trusts client headers!).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import hashlib
+import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 from pathlib import Path
+import posixpath
 import secrets
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from .calibrate import CalibratedKVProfile
 from .client import Broker
@@ -39,9 +41,12 @@ GATED_PATHS = frozenset({
     "/v1/embeddings",
 })
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
 _HOP_BY_HOP_HEADERS = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    "x-sluice-principal",
 })
 
 
@@ -57,6 +62,7 @@ class GateConfig:
     wait_s: float = 10.0
     max_body_bytes: int = 8 * MIB
     upstream_timeout_s: float = 300.0
+    client_timeout_s: float = 60.0
     model_config_path: str | Path | None = None
     kv_dtype: str = "bf16"
     calibrated_profile: CalibratedKVProfile | None = None
@@ -64,54 +70,87 @@ class GateConfig:
     backend_kind: str = "mlx_lm"
     template_verified: bool = False
     server_key: bytes | None = None
+    # Operator-configured bearer token -> principal name map (or derive via HMAC of Bearer token)
+    principal_tokens: dict[str, str] = field(default_factory=dict)
+    allow_non_loopback: bool = False
+
+
+def _normalize_path(raw_target: str) -> str | None:
+    """Reject absolute-form URIs, percent-decode, and normalize path segments."""
+    if not raw_target or not raw_target.startswith("/"):
+        return None
+    path_part = raw_target.split("?", 1)[0]
+    decoded = unquote(path_part)
+    if "\x00" in decoded or "\\" in decoded:
+        return None
+    norm = posixpath.normpath(decoded)
+    return norm
+
+
+def _is_loopback_host_header(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    h = host_header.strip().lower()
+    if h.startswith("["):
+        # IPv6 literal like [::1]:8081
+        end = h.find("]")
+        if end < 0:
+            return False
+        host_only = h[1:end]
+    else:
+        host_only = h.split(":", 1)[0]
+    return host_only in _LOOPBACK_HOSTS
+
+
+def _safe_pos_int(value: Any, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        raise ValueError("integer field cannot be boolean")
+    if isinstance(value, int) and value >= 0:
+        return value
+    raise ValueError(f"expected non-negative integer, got {value!r}")
 
 
 def _estimate_request_bytes(cfg: GateConfig, path: str, payload: dict[str, Any]) -> tuple[int, int]:
-    """Price incremental request bytes using calibrated profile, config.json, or base envelope."""
+    """Heuristic request memory sizing from calibrated profile, config.json, or base envelope."""
     base_uni = cfg.request_memory_bytes
     base_gpu = cfg.request_gpu_bytes if cfg.request_gpu_bytes is not None else base_uni
 
     if path == "/v1/embeddings":
         return base_uni, base_gpu
 
-    # Conservative token estimate: ~1 token per 3 UTF-8 bytes of request body + max_tokens
     raw_len = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
     prompt_toks = max(64, raw_len // 3)
-    max_new = int(payload.get("max_tokens") or payload.get("max_completion_tokens") or 1024)
-    total_toks = prompt_toks + max(0, max_new)
-    n_seq = max(1, int(payload.get("n") or 1))
+    max_new = _safe_pos_int(payload.get("max_tokens", payload.get("max_completion_tokens")), 1024)
+    total_toks = prompt_toks + max_new
+    n_seq = max(1, _safe_pos_int(payload.get("n"), 1))
 
     if cfg.calibrated_profile is not None:
         kv_b = cfg.calibrated_profile.predict_bytes(total_toks, sequences=n_seq)
-        uni = max(base_uni, kv_b)
-        gpu = max(base_gpu, kv_b)
-        return uni, gpu
+        return max(base_uni, kv_b), max(base_gpu, kv_b)
 
     if cfg.model_config_path is not None:
-        try:
-            est = estimate_kv_from_file(cfg.model_config_path, tokens=total_toks, sequences=n_seq, kv_dtype=cfg.kv_dtype)
-            uni = max(base_uni, est.total_bytes)
-            gpu = max(base_gpu, est.total_bytes)
-            return uni, gpu
-        except Exception:
-            pass
+        est = estimate_kv_from_file(cfg.model_config_path, tokens=total_toks, sequences=n_seq, kv_dtype=cfg.kv_dtype)
+        return max(base_uni, est.total_bytes), max(base_gpu, est.total_bytes)
 
     return base_uni, base_gpu
 
 
-def _format_503_body(path: str, code: str, message: str) -> bytes:
+def _format_error_body(path: str, code: str, message: str) -> bytes:
+    """SDK-compatible local error body (OpenAI or Anthropic shape)."""
     if path == "/v1/messages":
         body = {
             "type": "error",
             "error": {
-                "type": "overloaded_error",
+                "type": "overloaded_error" if code in ("insufficient_unified_memory", "broker_unavailable") else "invalid_request_error",
                 "message": message,
             },
         }
     else:
         body = {
             "error": {
-                "type": "server_error",
+                "type": "server_error" if code in ("insufficient_unified_memory", "broker_unavailable") else "invalid_request_error",
                 "code": code,
                 "message": message,
             },
@@ -126,6 +165,14 @@ class SluiceGateServer:
         parsed = urlparse(config.upstream_url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"invalid upstream_url: {config.upstream_url!r}")
+        if config.listen_host not in _LOOPBACK_HOSTS and not config.allow_non_loopback:
+            raise ValueError(
+                f"refusing to bind gate to non-loopback address {config.listen_host!r} without allow_non_loopback=True"
+            )
+        # Validate model_config_path eagerly at startup instead of silently falling back later
+        if config.model_config_path is not None:
+            estimate_kv_from_file(config.model_config_path, tokens=1024, kv_dtype=config.kv_dtype)
+
         self.config = config
         self._upstream_scheme = parsed.scheme
         self._upstream_host = parsed.hostname
@@ -140,23 +187,58 @@ class SluiceGateServer:
         with self._stats_lock:
             self.stats[key] = self.stats.get(key, 0) + 1
 
+    def _authenticate_principal(self, auth_header: str | None) -> str | None:
+        """Derive authenticated principal strictly from Authorization Bearer token (never X-Sluice-Principal)."""
+        if not auth_header:
+            return None
+        parts = auth_header.strip().split(" ", 1)
+        if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1].strip():
+            return None
+        token = parts[1].strip()
+        if self.config.principal_tokens:
+            for expected_tok, principal_name in self.config.principal_tokens.items():
+                if secrets.compare_digest(token, expected_tok):
+                    return principal_name
+            return None
+        # Derive opaque principal ID from HMAC of caller's Bearer token
+        return "tok_" + hmac.new(self._server_key, token.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
+
     def _make_handler_cls(self) -> type[BaseHTTPRequestHandler]:
         gate = self
 
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            timeout = gate.config.client_timeout_s
 
             def log_message(self, fmt: str, *args: Any) -> None:
-                pass  # Keep stdout clean unless debugging
+                pass
 
-            def _send_json(self, status: int, body: bytes, extra_headers: dict[str, str] | None = None) -> None:
+            def _send_json(
+                self,
+                status: int,
+                body: bytes,
+                extra_headers: dict[str, str] | None = None,
+                *,
+                close: bool = False,
+            ) -> None:
+                if close:
+                    self.close_connection = True
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                if close:
+                    self.send_header("Connection", "close")
                 for k, v in (extra_headers or {}).items():
                     self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(body)
+
+            def _check_host(self) -> bool:
+                if gate.config.listen_host in _LOOPBACK_HOSTS:
+                    if not _is_loopback_host_header(self.headers.get("Host")):
+                        self._send_json(403, _format_error_body(self.path, "invalid_host", "Non-loopback Host header rejected (DNS rebinding protection)"), close=True)
+                        return False
+                return True
 
             def _open_upstream(self) -> http.client.HTTPConnection:
                 if gate._upstream_scheme == "https":
@@ -171,7 +253,7 @@ class SluiceGateServer:
                     timeout=gate.config.upstream_timeout_s,
                 )
 
-            def _proxy_pass_through(self, method: str, raw_body: bytes | None, extra_headers: dict[str, str] | None = None) -> None:
+            def _proxy_pass_through(self, method: str, target_path: str, raw_body: bytes | None, extra_headers: dict[str, str] | None = None) -> None:
                 fwd_headers: dict[str, str] = {}
                 for k, v in self.headers.items():
                     if k.lower() not in _HOP_BY_HOP_HEADERS:
@@ -182,71 +264,105 @@ class SluiceGateServer:
                     fwd_headers["Content-Length"] = str(len(raw_body))
 
                 conn = self._open_upstream()
+                headers_sent = False
                 try:
-                    conn.request(method, self.path, body=raw_body, headers=fwd_headers)
+                    conn.request(method, target_path, body=raw_body, headers=fwd_headers)
                     resp = conn.getresponse()
                     self.send_response(resp.status, resp.reason)
                     is_chunked = False
                     resp_len = resp.getheader("Content-Length")
+                    no_body = resp.status in (204, 304)
                     for k, v in resp.getheaders():
                         kl = k.lower()
-                        if kl in _HOP_BY_HOP_HEADERS:
+                        if kl in _HOP_BY_HOP_HEADERS or kl in ("date", "server"):
                             continue
                         self.send_header(k, v)
-                    if resp_len is not None:
+                    if no_body:
+                        self.send_header("Content-Length", "0")
+                    elif resp_len is not None:
                         self.send_header("Content-Length", resp_len)
                     else:
                         self.send_header("Transfer-Encoding", "chunked")
                         is_chunked = True
                     self.end_headers()
+                    headers_sent = True
 
-                    while True:
-                        chunk = resp.read(4096)
-                        if not chunk:
-                            break
+                    if not no_body:
+                        while True:
+                            # read1() forwards each SSE chunk IMMEDIATELY without waiting to fill 4 KiB!
+                            chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
+                            if not chunk:
+                                break
+                            if is_chunked:
+                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                            else:
+                                self.wfile.write(chunk)
+                            self.wfile.flush()
                         if is_chunked:
-                            self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
-                        else:
-                            self.wfile.write(chunk)
-                        self.wfile.flush()
-                    if is_chunked:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
+                            self.wfile.write(b"0\r\n\r\n")
+                            self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
-                    pass
+                    self.close_connection = True
                 except OSError as exc:
                     gate._inc("errors")
-                    try:
-                        self._send_json(502, _format_503_body(self.path, "upstream_unavailable", f"Upstream error: {exc}"))
-                    except OSError:
-                        pass
+                    self.close_connection = True
+                    if not headers_sent:
+                        try:
+                            self._send_json(502, _format_error_body(target_path, "upstream_unavailable", f"Upstream error: {exc}"), close=True)
+                        except OSError:
+                            pass
                 finally:
                     conn.close()
 
             def do_GET(self) -> None:
-                if self.path == "/sluice/health":
+                if not self._check_host():
+                    return
+                norm = _normalize_path(self.path)
+                if norm is None:
+                    self._send_json(400, _format_error_body("/", "invalid_request", "invalid request path"), close=True)
+                    return
+                if norm == "/sluice/health":
                     with gate._stats_lock:
                         snap = dict(gate.stats)
                     self._send_json(200, json.dumps({"ok": True, "stats": snap}).encode("utf-8"))
                     return
-                self._proxy_pass_through("GET", None)
+                if gate.config.privacy_mode != PrivacyMode.SHARED:
+                    gate._inc("rejected_403")
+                    self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", "Non-gated GET endpoints are blocked in isolated privacy modes"), close=True)
+                    return
+                self._proxy_pass_through("GET", self.path, None)
 
             def do_POST(self) -> None:
                 gate._inc("requests")
-                path_clean = self.path.split("?", 1)[0]
+                if not self._check_host():
+                    return
+                norm = _normalize_path(self.path)
+                if norm is None:
+                    self._send_json(400, _format_error_body("/", "invalid_request", "invalid request path"), close=True)
+                    return
+
+                # Reject Transfer-Encoding on incoming requests to prevent request smuggling
+                if self.headers.get("Transfer-Encoding") is not None:
+                    self._send_json(501, _format_error_body(norm, "unsupported_transfer_encoding", "Transfer-Encoding on request bodies is not supported; send Content-Length"), close=True)
+                    return
+
                 raw_len_hdr = self.headers.get("Content-Length")
                 try:
                     body_len = int(raw_len_hdr) if raw_len_hdr is not None else 0
                 except ValueError:
-                    self._send_json(400, json.dumps({"error": "invalid Content-Length"}).encode("utf-8"))
+                    self._send_json(400, _format_error_body(norm, "invalid_request", "invalid Content-Length"), close=True)
                     return
                 if body_len < 0 or body_len > gate.config.max_body_bytes:
-                    self._send_json(413, json.dumps({"error": f"request body exceeds {gate.config.max_body_bytes} bytes"}).encode("utf-8"))
+                    self._send_json(413, _format_error_body(norm, "payload_too_large", f"request body exceeds {gate.config.max_body_bytes} bytes"), close=True)
                     return
                 raw_body = self.rfile.read(body_len) if body_len > 0 else b""
 
-                if path_clean not in GATED_PATHS:
-                    self._proxy_pass_through("POST", raw_body)
+                if norm not in GATED_PATHS:
+                    if gate.config.privacy_mode != PrivacyMode.SHARED:
+                        gate._inc("rejected_403")
+                        self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", f"Path {norm!r} is blocked in {gate.config.privacy_mode.value} privacy mode"), close=True)
+                        return
+                    self._proxy_pass_through("POST", self.path, raw_body)
                     return
 
                 try:
@@ -254,16 +370,22 @@ class SluiceGateServer:
                     if not isinstance(payload, dict):
                         raise ValueError("JSON body must be an object")
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-                    self._send_json(400, json.dumps({"error": f"invalid JSON body: {exc}"}).encode("utf-8"))
+                    self._send_json(400, _format_error_body(norm, "invalid_request", f"invalid JSON body: {exc}"), close=True)
                     return
 
-                # Optional PrefixWall v2 enforcement
                 extra_headers: dict[str, str] = {}
                 if gate.config.privacy_mode != PrivacyMode.SHARED:
-                    principal = self.headers.get("X-Sluice-Principal", "default-principal")
+                    principal = ""
+                    if gate.config.privacy_mode == PrivacyMode.PRINCIPAL:
+                        auth_p = gate._authenticate_principal(self.headers.get("Authorization"))
+                        if auth_p is None:
+                            gate._inc("rejected_403")
+                            self._send_json(401, _format_error_body(norm, "authentication_required", "Valid Authorization: Bearer token required in principal privacy mode"), close=True)
+                            return
+                        principal = auth_p
                     try:
                         payload, extra_headers, receipt = prepare_isolated_request(
-                            path=path_clean,
+                            path=norm,
                             payload=payload,
                             mode=gate.config.privacy_mode,
                             backend_kind=gate.config.backend_kind,
@@ -275,16 +397,20 @@ class SluiceGateServer:
                         extra_headers["X-Sluice-Isolation"] = receipt.mechanism
                     except PermissionError as exc:
                         gate._inc("rejected_403")
-                        self._send_json(403, json.dumps({"error": {"code": "privacy_policy_rejected", "message": str(exc)}}).encode("utf-8"))
+                        self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", str(exc)), close=True)
                         return
                     except ValueError as exc:
-                        self._send_json(400, json.dumps({"error": {"code": "invalid_request", "message": str(exc)}}).encode("utf-8"))
+                        self._send_json(400, _format_error_body(norm, "invalid_request", str(exc)), close=True)
                         return
 
-                uni_bytes, gpu_bytes = _estimate_request_bytes(gate.config, path_clean, payload)
+                try:
+                    uni_bytes, gpu_bytes = _estimate_request_bytes(gate.config, norm, payload)
+                except ValueError as exc:
+                    self._send_json(400, _format_error_body(norm, "invalid_request", str(exc)), close=True)
+                    return
+
                 model_label = str(payload.get("model") or "gate-req")[:48]
 
-                # Acquire Sluice lease across the full upstream request + streaming lifetime
                 try:
                     broker = Broker.connect(
                         socket_path=gate.config.socket_path,
@@ -297,7 +423,7 @@ class SluiceGateServer:
                     gate._inc("denied_503")
                     self._send_json(
                         503,
-                        _format_503_body(path_clean, "broker_unavailable", exc.message),
+                        _format_error_body(norm, "broker_unavailable", exc.message),
                         {"Retry-After": "2", "retry-after-ms": "2000"},
                     )
                     return
@@ -319,19 +445,19 @@ class SluiceGateServer:
                             retry_s = max(1, int(math.ceil(retry_ms / 1000.0)))
                             self._send_json(
                                 503,
-                                _format_503_body(path_clean, "insufficient_unified_memory", exc.message),
+                                _format_error_body(norm, "insufficient_unified_memory", exc.message),
                                 {"Retry-After": str(retry_s), "retry-after-ms": str(retry_ms)},
                             )
                             return
 
                         gate._inc("admitted")
                         with lease:
-                            self._proxy_pass_through("POST", raw_body, extra_headers=extra_headers)
+                            self._proxy_pass_through("POST", norm, raw_body, extra_headers=extra_headers)
                 except SluiceError as exc:
                     gate._inc("denied_503")
                     self._send_json(
                         503,
-                        _format_503_body(path_clean, exc.code, exc.message),
+                        _format_error_body(norm, exc.code, exc.message),
                         {"Retry-After": "2", "retry-after-ms": "2000"},
                     )
 

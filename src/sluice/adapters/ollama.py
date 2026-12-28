@@ -79,11 +79,12 @@ def shed_model(
         except Exception:
             still_loaded = True
 
+    verified_unloaded = bool(requested and verify and not still_loaded)
     return {
         "model": model_name,
         "shed_requested": requested,
-        "verified_unloaded": requested and verify and not still_loaded,
-        "freed_vram_est_bytes": max(0, before_vram - after_vram) if verify else 0,
+        "verified_unloaded": verified_unloaded,
+        "freed_vram_est_bytes": max(0, before_vram - after_vram) if verified_unloaded else 0,
         "error": error,
     }
 

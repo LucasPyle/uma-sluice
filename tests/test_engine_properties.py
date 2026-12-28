@@ -284,8 +284,17 @@ class TestEngineInvariants(unittest.TestCase):
                 if out.granted:
                     assert out.lease is not None
                     active.append((conn, out.lease.lease_id, pid, req_uni, req_gpu))
-                    # Core safety invariant checked on EVERY grant
-                    hr = eng.headroom()
+                    # Independent accounting oracle (computes ground truth directly from SimulatedTelemetry + active list!)
+                    snap_gt = tel.sample()
+                    live_by_pid: dict[int, int] = {}
+                    total_gpu_res = 0
+                    for _, _, apid, auni, agpu in active:
+                        live_by_pid[apid] = live_by_pid.get(apid, 0) + auni
+                        total_gpu_res += agpu
+                    oracle_u_uni = sum(max(0, r_u - tel.processes[apid].footprint_bytes) for apid, r_u in live_by_pid.items() if tel.processes[apid].alive)
+                    oracle_eff_uni = snap_gt.used_unified_bytes + oracle_u_uni
+                    self.assertLessEqual(oracle_eff_uni, uni_limit)
+                    hr = eng.headroom(refresh=False)
                     self.assertLessEqual(hr["effective_unified_bytes"], uni_limit)
                     self.assertLessEqual(hr["effective_gpu_bytes"], gpu_limit)
             elif action < 0.70 and active:

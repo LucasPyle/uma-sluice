@@ -1,13 +1,14 @@
-"""Sluice Unix-socket admission daemon.
+"""Sluice Unix-socket admission daemon (v0.2 hardened).
 
 Guarantees:
-- Exclusive lifetime `fcntl.flock` on `broker.lock` (no split-brain brokers).
+- Exclusive lifetime `fcntl.flock` on `broker.lock` + monotonic `broker.epoch`.
 - Private directory mode 0700, socket mode 0600, Darwin 104-byte `sun_path` check.
 - Inode-verified socket cleanup on shutdown (never unlinks a successor's socket).
 - Kernel peer authentication via LOCAL_PEERTOKEN / LOCAL_PEERPID (same UID only).
-- EMFILE-resilient accept loop, bounded clients, unconditional 64 KiB frame cap.
-- Dedicated 10 Hz background telemetry sampler thread (never blocks under locks).
-- 4-class priority wait queue with cooperative reclaim dispatch (trim/unwire/yield/evict).
+- Non-blocking queued `acquire`: reader thread stays responsive for `release`,
+  `reclaimed`, `status`, and EOF while requests wait in the priority queue.
+- Reclaim commands are dispatched OUTSIDE locks; failed grant sends release immediately.
+- Frame size capped unconditionally at 64 KiB (oversized `status` paginates cleanly).
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ import errno
 import fcntl
 import os
 from pathlib import Path
-import queue
 import secrets
 import socket
 import sys
@@ -26,7 +26,7 @@ import time
 from typing import Any
 
 from .engine import AdmissionOutcome, SluiceEngine
-from .protocol import FrameError, MAX_FRAME_BYTES, PROTOCOL_VERSION, decode_frame, encode_frame, error_reply, ok_reply
+from .protocol import FrameError, MAX_FRAME_BYTES, decode_frame, encode_frame, error_reply, ok_reply
 from .telemetry import TelemetryProvider, default_telemetry
 from .types import Budgets, Priority, ProcessIdentity
 from .units import require_non_negative_int
@@ -98,8 +98,7 @@ class _PendingWaiter:
     label: str
     parent_lease_id: str | None
     deadline_ns: int
-    event: threading.Event = field(default_factory=threading.Event)
-    outcome: AdmissionOutcome | None = None
+    wall_deadline: float
     cancelled: bool = False
 
 
@@ -114,8 +113,8 @@ class SluiceDaemon:
         budgets: Budgets | None = None,
         max_clients: int = 256,
         sampler_hz: float = 10.0,
-        start_warming: bool = False,
-        epoch: int = 1,
+        start_warming: bool | None = None,
+        epoch: int | None = None,
     ) -> None:
         self.socket_path = Path(socket_path) if socket_path is not None else default_socket_path()
         if len(str(self.socket_path).encode("utf-8")) > _DARWIN_SUN_PATH_MAX:
@@ -123,13 +122,21 @@ class SluiceDaemon:
                 f"socket path exceeds Darwin sun_path limit ({_DARWIN_SUN_PATH_MAX} bytes): {self.socket_path}"
             )
         self.lock_path = self.socket_path.with_suffix(".lock")
+        self.epoch_path = self.socket_path.with_suffix(".epoch")
         self.telemetry = telemetry or default_telemetry()
         if budgets is None:
             initial = self.telemetry.sample()
             mem = initial.memsize_bytes if initial.memsize_bytes > 0 else 16 * 1024**3
             budgets = Budgets.for_machine(mem, iogpu_wired_limit_bytes=initial.iogpu_wired_limit_bytes)
         self.budgets = budgets
-        self.engine = SluiceEngine(self.telemetry, budgets, epoch=epoch, start_warming=start_warming)
+        self._explicit_epoch = epoch
+        self._explicit_warming = start_warming
+        self.engine = SluiceEngine(
+            self.telemetry,
+            budgets,
+            epoch=epoch if epoch is not None else 1,
+            start_warming=bool(start_warming) if start_warming is not None else False,
+        )
         self.max_clients = max(4, int(max_clients))
         self._sampler_interval = 1.0 / max(1.0, float(sampler_hz))
 
@@ -145,10 +152,27 @@ class SluiceDaemon:
         self._wake_scheduler = threading.Event()
         self._threads: list[threading.Thread] = []
 
+    def _bump_persisted_epoch(self) -> tuple[int, bool]:
+        """Increment monotonic broker epoch file; returns (new_epoch, is_restart)."""
+        prev = 0
+        if self.epoch_path.exists():
+            try:
+                prev = int(self.epoch_path.read_text(encoding="ascii").strip())
+            except Exception:
+                prev = 0
+        new_ep = self._explicit_epoch if self._explicit_epoch is not None else (prev + 1)
+        is_restart = prev > 0
+        try:
+            self.epoch_path.write_text(f"{new_ep}\n", encoding="ascii")
+            os.chmod(self.epoch_path, 0o600)
+        except OSError:
+            pass
+        return new_ep, is_restart
+
     def start(self) -> None:
         _ensure_private_dir(self.socket_path.parent)
 
-        # 1. Acquire exclusive lifetime lock BEFORE touching socket file
+        # 1. Acquire exclusive lifetime lock BEFORE touching epoch or socket file
         fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -159,14 +183,19 @@ class SluiceDaemon:
         os.write(fd, f"{os.getpid()}\n".encode("ascii"))
         self._lock_fd = fd
 
-        # 2. Safe stale socket removal (we own the lock, so no live peer daemon can race us)
+        # 2. Bump monotonic epoch & auto-enable warming on restart unless explicitly overridden
+        new_epoch, is_restart = self._bump_persisted_epoch()
+        warming = self._explicit_warming if self._explicit_warming is not None else is_restart
+        self.engine = SluiceEngine(self.telemetry, self.budgets, epoch=new_epoch, start_warming=warming)
+
+        # 3. Safe stale socket removal (we hold the exclusive lock)
         if self.socket_path.exists() or self.socket_path.is_symlink():
             try:
                 self.socket_path.unlink()
             except OSError:
                 pass
 
-        # 3. Bind with strict 0o077 umask so socket is never world-accessible even briefly
+        # 4. Bind with strict 0o077 umask
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask = os.umask(0o077)
         try:
@@ -179,10 +208,9 @@ class SluiceDaemon:
         self._srv_sock = srv
         self._sock_inode = os.stat(self.socket_path).st_ino
 
-        # Seed initial snapshot immediately
         self.engine.update_snapshot()
 
-        # 4. Launch background sampler, scheduler, and accept threads
+        # 5. Launch background sampler, scheduler, and accept threads
         self._stop_evt.clear()
         for name, target in (
             ("sluice-sampler", self._sampler_loop),
@@ -214,7 +242,6 @@ class SluiceDaemon:
                 pass
             self._srv_sock = None
 
-        # Close all client connections cleanly
         with self._clients_lock:
             clients = list(self._clients.values())
             self._clients.clear()
@@ -225,18 +252,15 @@ class SluiceDaemon:
             except OSError:
                 pass
 
-        # Wake any blocked waiters
         with self._waiters_lock:
             for w in self._waiters:
                 w.cancelled = True
-                w.event.set()
             self._waiters.clear()
 
         for t in self._threads:
             t.join(timeout=1.5)
         self._threads.clear()
 
-        # Inode-verified unlink so we never delete a successor's socket
         if self._sock_inode is not None:
             try:
                 st = os.stat(self.socket_path)
@@ -266,7 +290,6 @@ class SluiceDaemon:
             self._stop_evt.wait(self._sampler_interval)
 
     def _scheduler_loop(self) -> None:
-        """Process priority wait queue and drive cooperative reclaim every 50 ms."""
         while not self._stop_evt.is_set():
             self._wake_scheduler.wait(0.05)
             self._wake_scheduler.clear()
@@ -275,29 +298,33 @@ class SluiceDaemon:
             self._process_waiters()
 
     def _process_waiters(self) -> None:
-        now = self.telemetry.now_ns()
+        """Process priority wait queue cleanly; perform ALL socket I/O outside _waiters_lock."""
+        now_ns = self.telemetry.now_ns()
+        now_wall = time.monotonic()
+
+        outbound_replies: list[tuple[_ClientConn, Any, AdmissionOutcome, str | None]] = []
+        outbound_reclaims: list[tuple[str, dict[str, Any]]] = []
+        queue_became_empty = False
+
         with self._waiters_lock:
             if not self._waiters:
                 return
-            # Sort: highest priority first, then FIFO seq
             self._waiters.sort(key=lambda w: (-int(w.priority), w.seq))
             remaining: list[_PendingWaiter] = []
             highest_blocked_prio: Priority | None = None
 
             for w in self._waiters:
                 if w.cancelled or w.conn.closed:
-                    w.event.set()
                     continue
-                if now >= w.deadline_ns:
-                    w.outcome = AdmissionOutcome(
+                if now_ns >= w.deadline_ns or now_wall >= w.wall_deadline:
+                    timeout_out = AdmissionOutcome(
                         granted=False,
                         error_code="queue_timeout",
                         error_message="Timed out waiting for unified/GPU memory budget",
                         retry_after_ms=2000,
                     )
-                    w.event.set()
+                    outbound_replies.append((w.conn, w.req_id, timeout_out, None))
                     continue
-                # Strict priority barrier: lower priority may not pass a waiting higher priority
                 if highest_blocked_prio is not None and w.priority < highest_blocked_prio:
                     remaining.append(w)
                     continue
@@ -317,12 +344,10 @@ class SluiceDaemon:
                     caps=w.conn.caps,
                     parent_lease_id=w.parent_lease_id,
                 )
-                if outcome.granted:
-                    w.outcome = outcome
-                    w.event.set()
+                if outcome.granted and outcome.lease is not None:
+                    outbound_replies.append((w.conn, w.req_id, outcome, outcome.lease.lease_id))
                     continue
 
-                # Could not grant yet -> trigger cooperative reclaim if insufficient_memory
                 if outcome.error_code == "insufficient_memory":
                     need_uni = int(outcome.detail.get("deficit_unified_bytes", w.unified_bytes))
                     need_gpu = int(outcome.detail.get("deficit_gpu_bytes", w.gpu_bytes))
@@ -333,18 +358,31 @@ class SluiceDaemon:
                         reason=f"{w.priority.label}_waiter",
                     )
                     for cmd in cmds:
-                        self._dispatch_reclaim(cmd.conn_id, cmd.to_event())
+                        outbound_reclaims.append((cmd.conn_id, cmd.to_event()))
                     highest_blocked_prio = w.priority
                     remaining.append(w)
                 elif outcome.error_code in ("warming", "memory_pressure", "thermal_pressure"):
                     highest_blocked_prio = w.priority
                     remaining.append(w)
                 else:
-                    # Fatal/invalid/telemetry_unavailable error -> fail immediately
-                    w.outcome = outcome
-                    w.event.set()
+                    outbound_replies.append((w.conn, w.req_id, outcome, None))
 
             self._waiters = remaining
+            queue_became_empty = len(self._waiters) == 0
+
+        if queue_became_empty:
+            self.engine.reset_reclaim_trackers()
+
+        # Perform ALL socket sends outside _waiters_lock (prevents slow-client scheduler stalls)
+        for conn, req_id, outcome, granted_lid in outbound_replies:
+            sent = self._send_acquire_outcome(conn, req_id, outcome)
+            if not sent and granted_lid is not None:
+                # Client vanished before receiving grant -> release immediately (zero orphan leases!)
+                self.engine.release(conn_id=conn.conn_id, lease_id=granted_lid)
+                self._wake_scheduler.set()
+
+        for target_conn_id, event_payload in outbound_reclaims:
+            self._dispatch_reclaim(target_conn_id, event_payload)
 
     def _dispatch_reclaim(self, conn_id: str, event_payload: dict[str, Any]) -> None:
         with self._clients_lock:
@@ -364,7 +402,6 @@ class SluiceDaemon:
             except OSError as exc:
                 if self._stop_evt.is_set():
                     break
-                # Survive transient EMFILE / ENFILE / ECONNABORTED without killing the daemon
                 if exc.errno in (errno.EMFILE, errno.ENFILE, errno.ECONNABORTED, errno.EAGAIN, errno.EINTR):
                     time.sleep(0.05)
                     continue
@@ -440,7 +477,6 @@ class SluiceDaemon:
                 for w in self._waiters:
                     if w.conn.conn_id == client.conn_id:
                         w.cancelled = True
-                        w.event.set()
             try:
                 client.sock.close()
             except OSError:
@@ -471,6 +507,8 @@ class SluiceDaemon:
             self._op_reclaimed(client, req_id, msg)
         elif op == "release":
             self._op_release(client, req_id, msg)
+        elif op == "force_release":
+            self._op_force_release(client, req_id, msg)
         elif op == "status":
             self._op_status(client, req_id, msg)
         else:
@@ -508,7 +546,6 @@ class SluiceDaemon:
             return None, "target_pid must be a positive integer"
         if target_pid == client.identity.pid:
             return client.identity, None
-        # Verify caller is the parent of target_pid (prevents arbitrary PID spoofing)
         ppid = self.telemetry.parent_pid(target_pid)
         if ppid != client.identity.pid:
             return None, f"target_pid {target_pid} is not a direct child of peer pid {client.identity.pid}"
@@ -518,6 +555,7 @@ class SluiceDaemon:
         return ProcessIdentity(uid=client.identity.uid, pid=target_pid, start_abstime=start_abs), None
 
     def _op_acquire(self, client: _ClientConn, req_id: Any, msg: dict[str, Any]) -> None:
+        """Non-blocking acquire: grants immediately or enqueues in priority scheduler without stalling the reader."""
         try:
             unified_bytes = require_non_negative_int(msg.get("unified_bytes"), name="unified_bytes")
             raw_gpu = msg.get("gpu_bytes")
@@ -543,10 +581,10 @@ class SluiceDaemon:
             client.send_json(error_reply(req_id, "unauthorized_target_pid", err or "invalid target_pid"))
             return
 
-        # Fast-path try if no higher-priority waiter is queued
+        # Fast-path only if NO equal-or-higher priority waiter is already queued (preserves FIFO)
         can_try_fast = True
         with self._waiters_lock:
-            if any(w.priority > priority and not w.cancelled for w in self._waiters):
+            if any(w.priority >= priority and not w.cancelled for w in self._waiters):
                 can_try_fast = False
 
         if can_try_fast:
@@ -566,17 +604,20 @@ class SluiceDaemon:
                 parent_lease_id=parent_lease_id,
             )
             if outcome.granted or wait_ms == 0 or outcome.error_code not in ("insufficient_memory", "warming", "memory_pressure", "thermal_pressure"):
-                self._send_acquire_outcome(client, req_id, outcome)
+                sent = self._send_acquire_outcome(client, req_id, outcome)
+                if not sent and outcome.granted and outcome.lease is not None:
+                    self.engine.release(conn_id=client.conn_id, lease_id=outcome.lease.lease_id)
                 return
 
         if wait_ms == 0:
             client.send_json(
-                error_reply(req_id, "insufficient_memory", "Higher-priority request is waiting in queue", retry_after_ms=1000)
+                error_reply(req_id, "insufficient_memory", "Another equal or higher priority request is waiting in queue", retry_after_ms=1000)
             )
             return
 
-        # Enqueue in priority wait queue and drive cooperative reclaim
+        # Non-blocking enqueue: return immediately so client reader stays responsive for releases & acks!
         deadline_ns = self.telemetry.now_ns() + wait_ms * 1_000_000
+        wall_deadline = time.monotonic() + (wait_ms / 1000.0)
         with self._waiters_lock:
             self._waiter_seq += 1
             waiter = _PendingWaiter(
@@ -593,23 +634,14 @@ class SluiceDaemon:
                 label=label,
                 parent_lease_id=parent_lease_id,
                 deadline_ns=deadline_ns,
+                wall_deadline=wall_deadline,
             )
             self._waiters.append(waiter)
         self._wake_scheduler.set()
 
-        # Block this client handler thread until granted, timed out, or daemon stopped
-        waiter.event.wait(timeout=(wait_ms / 1000.0) + 1.0)
-        outcome = waiter.outcome or AdmissionOutcome(
-            granted=False,
-            error_code="queue_timeout",
-            error_message="Timed out waiting for unified/GPU memory budget",
-            retry_after_ms=2000,
-        )
-        self._send_acquire_outcome(client, req_id, outcome)
-
-    def _send_acquire_outcome(self, client: _ClientConn, req_id: Any, outcome: AdmissionOutcome) -> None:
+    def _send_acquire_outcome(self, client: _ClientConn, req_id: Any, outcome: AdmissionOutcome) -> bool:
         if outcome.granted and outcome.lease is not None:
-            client.send_json(
+            return client.send_json(
                 ok_reply(
                     req_id,
                     lease_id=outcome.lease.lease_id,
@@ -618,16 +650,15 @@ class SluiceDaemon:
                     apply=outcome.apply_ceilings,
                 )
             )
-        else:
-            client.send_json(
-                error_reply(
-                    req_id,
-                    outcome.error_code or "insufficient_memory",
-                    outcome.error_message or "admission denied",
-                    retry_after_ms=outcome.retry_after_ms,
-                    detail=outcome.detail,
-                )
+        return client.send_json(
+            error_reply(
+                req_id,
+                outcome.error_code or "insufficient_memory",
+                outcome.error_message or "admission denied",
+                retry_after_ms=outcome.retry_after_ms,
+                detail=outcome.detail,
             )
+        )
 
     def _op_reattach(self, client: _ClientConn, req_id: Any, msg: dict[str, Any]) -> None:
         try:
@@ -645,6 +676,12 @@ class SluiceDaemon:
         label = str(msg.get("label") or client.client_name)[:80]
         raw_parent = msg.get("parent_lease_id")
         parent_lease_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent.strip() else None
+
+        ident, err = self._resolve_target_identity(client, msg.get("target_pid"))
+        if err is not None or ident is None:
+            client.send_json(error_reply(req_id, "unauthorized_target_pid", err or "invalid target_pid"))
+            return
+
         outcome = self.engine.reattach(
             conn_id=client.conn_id,
             lease_id=lease_id,
@@ -652,13 +689,14 @@ class SluiceDaemon:
             client_name=client.client_name,
             runtime=client.runtime,
             label=label,
-            identity=client.identity,
+            identity=ident,
             unified_bytes=unified_bytes,
             gpu_bytes=gpu_bytes,
             priority=priority,
             preemptible=preemptible,
             killable=killable,
             caps=client.caps,
+            parent_lease_id=parent_lease_id,
         )
         self._send_acquire_outcome(client, req_id, outcome)
 
@@ -684,23 +722,48 @@ class SluiceDaemon:
         if not ok:
             client.send_json(error_reply(req_id, "lease_not_found", f"owned lease not found: {lease_id}"))
             return
-        # Refresh telemetry so kernel-measured delta wakes waiters promptly
         self.engine.update_snapshot()
         self._wake_scheduler.set()
         client.send_json(ok_reply(req_id, lease_id=lease_id, acknowledged=True))
 
     def _op_release(self, client: _ClientConn, req_id: Any, msg: dict[str, Any]) -> None:
         lease_id = str(msg.get("lease_id") or "")
-        ok = self.engine.release(conn_id=client.conn_id, lease_id=lease_id)
+        ok, updated_ceilings = self.engine.release(conn_id=client.conn_id, lease_id=lease_id)
         if not ok:
             client.send_json(error_reply(req_id, "lease_not_found", f"owned lease not found: {lease_id}"))
             return
         self._wake_scheduler.set()
-        client.send_json(ok_reply(req_id, lease_id=lease_id, released=True))
+        client.send_json(ok_reply(req_id, lease_id=lease_id, released=True, apply=updated_ceilings))
+
+    def _op_force_release(self, client: _ClientConn, req_id: Any, msg: dict[str, Any]) -> None:
+        lease_id = str(msg.get("lease_id") or "")
+        ok = self.engine.force_release(lease_id)
+        if not ok:
+            client.send_json(error_reply(req_id, "lease_not_found", f"lease not found: {lease_id}"))
+            return
+        self._wake_scheduler.set()
+        client.send_json(ok_reply(req_id, lease_id=lease_id, force_released=True))
 
     def _op_status(self, client: _ClientConn, req_id: Any, msg: dict[str, Any]) -> None:
         include_all = bool(msg.get("include_leases", False))
-        st = self.engine.status(conn_id=client.conn_id, include_all_leases=include_all)
+        try:
+            max_leases = require_non_negative_int(msg.get("max_leases", 100), name="max_leases")
+        except ValueError:
+            max_leases = 100
+        st = self.engine.status(conn_id=client.conn_id, include_all_leases=include_all, max_leases=max_leases)
         with self._waiters_lock:
             st["queued_waiters"] = sum(1 for w in self._waiters if not w.cancelled)
-        client.send_json(ok_reply(req_id, **st))
+        reply = ok_reply(req_id, **st)
+        # Ensure status response ALWAYS fits within MAX_FRAME_BYTES (paginate leases down if needed)
+        while True:
+            try:
+                encode_frame(reply)
+                break
+            except FrameError:
+                leases = reply.get("leases") or []
+                if not leases:
+                    reply = error_reply(req_id, "frame_too_large", "status response exceeds 64 KiB frame limit")
+                    break
+                reply["leases"] = leases[: len(leases) // 2]
+                reply["leases_truncated"] = True
+        client.send_json(reply)

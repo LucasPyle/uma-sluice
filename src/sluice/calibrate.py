@@ -170,6 +170,7 @@ def fit_kv_samples(
                     quad_warn = True
                     a_lin = max(0.0, a_q)
                     b_lin = max(0.0, b_q_scaled / max_t)
+                    r2 = 1.0 - (ss_res_q / ss_tot) if ss_tot > 1e-12 else 1.0
 
     key = make_profile_key(config_sha256, runtime, runtime_version, kv_dtype)
     return CalibratedKVProfile(

@@ -145,15 +145,18 @@ class SimulatedTelemetry:
             return None, None, "ESRCH"
         return proc.footprint_bytes, proc.start_abstime, None
 
-    def process_alive(self, identity: ProcessIdentity) -> bool:
+    def process_alive_status(self, identity: ProcessIdentity) -> str:
         proc = self.processes.get(identity.pid)
         if proc is None or not proc.alive:
-            return False
+            return "exited"
         if identity.pidversion is not None and proc.pidversion != identity.pidversion:
-            return False
+            return "exited"
         if identity.start_abstime is not None and proc.start_abstime != identity.start_abstime:
-            return False
-        return True
+            return "exited"
+        return "alive"
+
+    def process_alive(self, identity: ProcessIdentity) -> bool:
+        return self.process_alive_status(identity) == "alive"
 
     def parent_pid(self, pid: int) -> int | None:
         proc = self.processes.get(pid)

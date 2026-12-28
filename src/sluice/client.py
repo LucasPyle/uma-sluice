@@ -78,6 +78,7 @@ class Lease:
         self._on_yield = on_yield
         self._on_evict = on_evict
         self._yield_requested = threading.Event()
+        self._lost = False
         self._released = False
         self._lock = threading.Lock()
         self.reclaim_history: list[dict[str, Any]] = []
@@ -85,6 +86,11 @@ class Lease:
     @property
     def yield_requested(self) -> bool:
         return self._yield_requested.is_set()
+
+    @property
+    def lost(self) -> bool:
+        """True if daemon restarted and automatic reattach failed."""
+        return self._lost
 
     def _apply_initial_ceilings(self) -> None:
         mode = (self._spec.apply or "").strip().lower()
@@ -177,7 +183,9 @@ class Lease:
 
         # Jittered backoff before re-entering the priority queue
         time.sleep(max(0.05, backoff_s * random.uniform(0.8, 1.3)))
-        wait_ms = self._spec.wait_ms if wait is None else int(max(0.0, wait) * 1000)
+        # If caller's original wait was 0, default to 30s on checkpoint re-acquire so background loops don't immediately fail
+        default_wait_s = max(self._spec.wait_ms / 1000.0, 30.0)
+        wait_s = default_wait_s if wait is None else max(0.0, float(wait))
         new_lease = self._broker.acquire(
             memory=self._spec.unified_bytes,
             gpu=self._spec.gpu_bytes,
@@ -189,20 +197,25 @@ class Lease:
             target_pid=self._spec.target_pid,
             parent_lease_id=self._spec.parent_lease_id,
             apply=self._spec.apply,
-            wait=wait_ms / 1000.0,
+            wait=wait_s,
             on_trim=self._on_trim,
             on_unwire=self._on_unwire,
             on_shed=self._on_shed,
             on_yield=self._on_yield,
             on_evict=self._on_evict,
         )
+        # Atomically transfer ownership & preserve any yield that arrived during replacement registration
         with self._lock:
             self.lease_id = new_lease.lease_id
             self.reattach_token = new_lease.reattach_token
             self.epoch = new_lease.epoch
             self.apply_ceilings = new_lease.apply_ceilings
             self._released = False
-            self._yield_requested.clear()
+            self._lost = False
+            if new_lease.yield_requested:
+                self._yield_requested.set()
+            else:
+                self._yield_requested.clear()
             self._broker._register_lease(self)
         return True
 
@@ -212,9 +225,20 @@ class Lease:
                 return
             self._released = True
             lid = self.lease_id
+            mode = (self._spec.apply or "").strip().lower()
         self._broker._unregister_lease(lid)
         try:
-            self._broker._release_id(lid)
+            reply = self._broker._release_id(lid)
+            # Re-apply updated process-wide ceilings if remaining leases exist on this PID
+            updated = reply.get("apply") if isinstance(reply, dict) else None
+            if isinstance(updated, dict) and updated.get("mlx_memory_limit_bytes", 0) > 0:
+                if mode == "mlx":
+                    apply_mlx_ceilings(
+                        wired_limit_bytes=updated.get("mlx_wired_limit_bytes"),
+                        memory_limit_bytes=updated.get("mlx_memory_limit_bytes"),
+                    )
+                elif mode == "mps" and updated.get("mps_memory_fraction", 0) > 0:
+                    apply_mps_ceilings(memory_fraction=float(updated["mps_memory_fraction"]))
         except SluiceError:
             pass
 
@@ -237,6 +261,7 @@ class Broker:
         caps: tuple[str, ...] = ("trim", "unwire", "yield"),
         timeout: float = 5.0,
         auto_reattach: bool = True,
+        on_reattach_failed: Callable[[Lease, Exception], None] | None = None,
     ) -> None:
         self.socket_path = Path(socket_path) if socket_path is not None else default_socket_path()
         self.client_name = client_name
@@ -244,6 +269,7 @@ class Broker:
         self.caps = tuple(caps)
         self.timeout = float(timeout)
         self.auto_reattach = auto_reattach
+        self._on_reattach_failed = on_reattach_failed
 
         self._pid = os.getpid()
         self._sock: socket.socket | None = None
@@ -362,15 +388,17 @@ class Broker:
         if not leases:
             return
         deadline = time.monotonic() + 8.0
+        last_exc: Exception = BrokerUnavailable("reattach_failed", "Failed to reattach after daemon restart")
         while not self._closed and time.monotonic() < deadline:
             time.sleep(0.3)
             try:
                 self._connect_and_hello()
+                all_ok = True
                 for lease in leases:
                     if lease._released:
                         continue
-                    self._rpc(
-                        {
+                    try:
+                        payload: dict[str, Any] = {
                             "op": "reattach",
                             "lease_id": lease.lease_id,
                             "reattach_token": lease.reattach_token,
@@ -380,12 +408,35 @@ class Broker:
                             "preemptible": bool(lease._spec.preemptible),
                             "killable": lease._spec.killable,
                             "label": lease._spec.label,
-                        },
-                        timeout=self.timeout,
-                    )
+                        }
+                        if lease._spec.parent_lease_id is not None:
+                            payload["parent_lease_id"] = lease._spec.parent_lease_id
+                        if lease._spec.target_pid is not None:
+                            payload["target_pid"] = lease._spec.target_pid
+                        self._rpc(payload, timeout=self.timeout)
+                    except SluiceError as exc:
+                        all_ok = False
+                        lease._lost = True
+                        if self._on_reattach_failed is not None:
+                            try:
+                                self._on_reattach_failed(lease, exc)
+                            except Exception:
+                                pass
+                if all_ok:
+                    return
                 return
-            except SluiceError:
+            except SluiceError as exc:
+                last_exc = exc
                 continue
+        # Reattach window exhausted: surface failure clearly on all active leases
+        for lease in leases:
+            if not lease._released:
+                lease._lost = True
+                if self._on_reattach_failed is not None:
+                    try:
+                        self._on_reattach_failed(lease, last_exc)
+                    except Exception:
+                        pass
 
     def _rpc(self, payload: dict[str, Any], *, timeout: float | None = None) -> dict[str, Any]:
         self._check_fork()
@@ -433,8 +484,11 @@ class Broker:
         with self._leases_lock:
             self._active_leases.pop(lease_id, None)
 
-    def _release_id(self, lease_id: str) -> None:
-        self._rpc({"op": "release", "lease_id": lease_id}, timeout=self.timeout)
+    def _release_id(self, lease_id: str) -> dict[str, Any]:
+        return self._rpc({"op": "release", "lease_id": lease_id}, timeout=self.timeout)
+
+    def force_release(self, lease_id: str) -> dict[str, Any]:
+        return self._rpc({"op": "force_release", "lease_id": lease_id}, timeout=self.timeout)
 
     def _send_reclaimed(
         self,
@@ -549,15 +603,16 @@ class Broker:
         """Acquire a lease for use as a `with broker.lease(...) as l:` context manager."""
         return self.acquire(**kwargs)
 
-    def status(self, *, include_leases: bool = False) -> dict[str, Any]:
-        return self._rpc({"op": "status", "include_leases": bool(include_leases)}, timeout=self.timeout)
+    def status(self, *, include_leases: bool = False, max_leases: int = 100) -> dict[str, Any]:
+        return self._rpc({"op": "status", "include_leases": bool(include_leases), "max_leases": int(max_leases)}, timeout=self.timeout)
 
     def close(self) -> None:
-        self._closed = True
+        # Release all active leases BEFORE stopping the reader loop (avoids RPC timeout stalls!)
         with self._leases_lock:
             leases = list(self._active_leases.values())
         for lease in leases:
             lease.release()
+        self._closed = True
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -615,11 +670,24 @@ class AsyncBroker:
         return cls(b)
 
     async def lease(self, **kwargs: Any) -> AsyncLease:
-        inner = await asyncio.to_thread(self._inner.acquire, **kwargs)
-        return AsyncLease(inner)
+        task = asyncio.create_task(asyncio.to_thread(self._inner.acquire, **kwargs))
+        try:
+            inner = await task
+            return AsyncLease(inner)
+        except asyncio.CancelledError:
+            # If the underlying acquire completes after cancellation, immediately release it (no orphan leases!)
+            def _cleanup(fut: asyncio.Future[Lease]) -> None:
+                if not fut.cancelled() and fut.exception() is None:
+                    try:
+                        fut.result().release()
+                    except Exception:
+                        pass
 
-    async def status(self, *, include_leases: bool = False) -> dict[str, Any]:
-        return await asyncio.to_thread(self._inner.status, include_leases=include_leases)
+            task.add_done_callback(_cleanup)
+            raise
+
+    async def status(self, *, include_leases: bool = False, max_leases: int = 100) -> dict[str, Any]:
+        return await asyncio.to_thread(self._inner.status, include_leases=include_leases, max_leases=max_leases)
 
     async def close(self) -> None:
         await asyncio.to_thread(self._inner.close)

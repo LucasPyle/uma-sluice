@@ -29,6 +29,10 @@ class TelemetryProvider(Protocol):
         """
         ...
 
+    def process_alive_status(self, identity: ProcessIdentity) -> str:
+        """Return 'alive', 'exited' (confirmed), or 'unknown' (EPERM/unavailable)."""
+        ...
+
     def process_alive(self, identity: ProcessIdentity) -> bool:
         """Return True if the exact process generation (pid + start_abstime/pidversion) is still live."""
         ...

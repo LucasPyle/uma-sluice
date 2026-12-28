@@ -62,7 +62,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         socket_path=args.socket,
         telemetry=tel,
         budgets=budgets,
-        start_warming=args.warming,
+        start_warming=False if args.no_warming else (True if args.warming else None),
     )
 
     def _handle_sig(signum: int, frame: Any) -> None:
@@ -275,9 +275,20 @@ def _cmd_kv(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_force_release(args: argparse.Namespace) -> int:
+    try:
+        with Broker.connect(socket_path=args.socket, client_name="sluice-cli", runtime="cli", caps=()) as b:
+            res = b.force_release(args.lease_id)
+    except SluiceError as exc:
+        print(f"sluice release: {exc.message}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def _cmd_gate(args: argparse.Namespace) -> int:
     host, _, port_s = args.listen.rpartition(":")
-    listen_host = host or "127.0.0.1"
+    listen_host = (host or "127.0.0.1").strip("[]")
     listen_port = int(port_s) if port_s else 8081
     cfg = GateConfig(
         upstream_url=args.upstream,
@@ -293,6 +304,7 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         privacy_mode=PrivacyMode(args.privacy),
         backend_kind=args.backend,
         template_verified=args.template_verified,
+        allow_non_loopback=args.allow_non_loopback,
     )
     server = SluiceGateServer(cfg)
 
@@ -353,7 +365,8 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--gpu-limit", default=None, help="GPU wired memory ceiling (e.g. 72GiB)")
     ps.add_argument("--guard", default=None, help="Unified safety guard band (e.g. 4GiB)")
     ps.add_argument("--gpu-guard", default=None, help="GPU wired safety guard band (e.g. 2GiB)")
-    ps.add_argument("--warming", action="store_true", help="Start in 10s warming window for reattach")
+    ps.add_argument("--warming", action="store_true", help="Force 10s warming window on startup")
+    ps.add_argument("--no-warming", action="store_true", help="Disable auto-warming on restart")
     ps.set_defaults(func=_cmd_serve)
 
     pl = sub.add_parser("lease", help="Run a command under a coordinated Sluice lease")
@@ -380,18 +393,23 @@ def build_parser() -> argparse.ArgumentParser:
     pd.add_argument("--json", action="store_true", help="Output raw JSON")
     pd.set_defaults(func=_cmd_doctor)
 
+    pr = sub.add_parser("release", help="Operator force-release of a stale or disconnected lease")
+    pr.add_argument("lease_id", help="Lease ID (e.g. L_...)")
+    pr.set_defaults(func=_cmd_force_release)
+
     pk = sub.add_parser("kv", help="Estimate KV-cache bytes from a model config.json")
     pk.add_argument("config", help="Path to Hugging Face config.json")
     pk.add_argument("--tokens", type=int, default=32768, help="Prompt + max_tokens length")
     pk.add_argument("--sequences", type=int, default=1, help="Concurrent sequences")
     pk.add_argument("--dtype", default="bf16", help="bf16|fp16|fp8|q8|q4")
-    pk.add_argument("--mla-mode", default="compressed", choices=("compressed", "decompressed"))
+    pk.add_argument("--mla-mode", default="decompressed", choices=("compressed", "decompressed"))
     pk.add_argument("--json", action="store_true")
     pk.set_defaults(func=_cmd_kv)
 
     pg = sub.add_parser("gate", help="Run OpenAI/Anthropic reverse-proxy gate returning 503 Retry-After under budget pressure")
     pg.add_argument("--upstream", required=True, help="Upstream server URL (e.g. http://127.0.0.1:8080)")
     pg.add_argument("--listen", default="127.0.0.1:8081", help="Local bind host:port")
+    pg.add_argument("--allow-non-loopback", action="store_true", help="Explicitly allow binding gate outside loopback")
     pg.add_argument("--request-memory", default="4GiB", help="Base unified memory reservation per request")
     pg.add_argument("--request-gpu", default=None, help="Base GPU wired reservation per request")
     pg.add_argument("--priority", default="interactive", help="interactive|standard|batch|background")

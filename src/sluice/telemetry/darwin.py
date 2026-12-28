@@ -170,6 +170,7 @@ class DarwinTelemetry:
         self._tb_numer, self._tb_denom = self._query_timebase()
         self._memsize = self._sysctl_u64("hw.memsize") or 0
         self._boot_uuid = self._sysctl_str("kern.bootsessionuuid") or ""
+        self._proc_translated = (self._sysctl_i32("sysctl.proc_translated") == 1)
         self._thermal_token: int | None = self._register_thermal_notify()
 
     def __del__(self) -> None:
@@ -330,6 +331,24 @@ class DarwinTelemetry:
 
     def sample(self) -> TelemetrySnapshot:
         ts = self.now_ns()
+        if self._proc_translated:
+            return TelemetrySnapshot(
+                sampled_ns=ts,
+                memsize_bytes=self._memsize,
+                used_unified_bytes=0,
+                wired_bytes=0,
+                compressor_bytes=0,
+                free_bytes=0,
+                purgeable_bytes=0,
+                swap_used_bytes=0,
+                compressions_total=0,
+                swapouts_total=0,
+                pressure=PressureLevel.UNKNOWN,
+                thermal=ThermalState.UNKNOWN,
+                boot_session_uuid=self._boot_uuid,
+                ok=False,
+                error="Rosetta-translated x86_64 Python detected (sysctl.proc_translated=1); run native arm64 Python",
+            )
         mem = self._memsize or (self._sysctl_u64("hw.memsize") or 0)
         if mem <= 0:
             return TelemetrySnapshot(
@@ -420,14 +439,20 @@ class DarwinTelemetry:
             return None, None, name
         return int(info.ri_phys_footprint), int(info.ri_proc_start_abstime), None
 
-    def process_alive(self, identity: ProcessIdentity) -> bool:
+    def process_alive_status(self, identity: ProcessIdentity) -> str:
+        """Distinguish confirmed 'alive', confirmed 'exited' (ESRCH/generation mismatch), and 'unknown' (EPERM/error)."""
         fp, start_abstime, err = self.process_footprint(identity.pid)
+        if err == "ESRCH":
+            return "exited"
         if err is not None or fp is None:
-            return False
+            return "unknown"
         if identity.start_abstime is not None and start_abstime is not None:
             if start_abstime != identity.start_abstime:
-                return False
-        return True
+                return "exited"
+        return "alive"
+
+    def process_alive(self, identity: ProcessIdentity) -> bool:
+        return self.process_alive_status(identity) == "alive"
 
     def parent_pid(self, pid: int) -> int | None:
         if pid <= 0:
@@ -435,7 +460,7 @@ class DarwinTelemetry:
         info = _ProcBsdInfo()
         sz = ctypes.sizeof(info)
         n = self._lib.proc_pidinfo(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), sz)
-        if n <= 0:
+        if n < sz:
             return None
         return int(info.pbi_ppid)
 

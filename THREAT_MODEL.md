@@ -1,25 +1,29 @@
-# Threat Model & Guarantees
+# Threat Model & Guarantees (uma-sluice v0.2)
 
-## Trust Boundary
+## 1. Local Daemon Trust Boundary (`sluice serve`)
 
-Sluice v0.1 is a **single-user local coordination daemon** on macOS.
+- **Trust boundary:** Single macOS UID. Runtime directory is `0700`, Unix socket and epoch/lock files are `0600`. Every accepted connection's UID is checked via `LOCAL_PEERTOKEN` (`audit_token_t`) and foreign UIDs are dropped immediately.
+- **No elevated privileges:** Zero `root`, `sudo`, kernel extensions, or system-wide `sysctl` writes.
+- **Same-UID scope:** Malicious code already running as your own macOS UID can read your files or kill your processes directly; Sluice does not attempt to sandbox mutually untrusted code sharing one UID.
 
-- **Boundary:** One macOS UID. The runtime directory is created mode `0700` and the Unix socket mode `0600`. Every accepted connection's UID is checked via `LOCAL_PEERTOKEN` / `getpeereid`, and foreign UIDs are dropped immediately.
-- **No elevated privileges:** Sluice never requires `root`, `sudo`, kernel extensions, or modifying system-wide `sysctl` values (`iogpu.wired_limit_mb`).
-- **Out of scope for v0.1:** Multi-user isolation between mutually untrusted macOS accounts, malicious same-UID code (which can already read your files or kill your processes), and cross-tenant prompt/KV-cache isolation (planned for v0.2 with native backend `cache_salt` and render-and-assert checks).
+## 2. Reverse-Proxy Gate Trust Boundary (`sluice gate`)
 
-## What Sluice Guarantees
+- **Loopback by default:** Binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`) unless `--allow-non-loopback` is explicitly passed, and enforces loopback `Host` header validation to mitigate DNS rebinding.
+- **Smuggling & slow-client defenses:** Rejects incoming `Transfer-Encoding` (`HTTP 501` + `Connection: close`), enforces a hard `max_body_bytes` cap (`8 MiB`), sets per-client socket timeouts (`60s`), and closes connections on early error responses.
+- **Privacy modes (`--privacy shared|principal|stateless`, Experimental):**
+  - In `principal` and `stateless` modes, only normalized, percent-decoded `GATED_PATHS` (`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/embeddings`) are permitted; all other `GET`/`POST` paths return `HTTP 403`.
+  - `X-Sluice-Principal` is stripped and never trusted. In `principal` mode, principals are authenticated strictly via operator-configured `principal_tokens` or HMAC of `Authorization: Bearer <token>` (unauthenticated requests receive `HTTP 401`).
+  - PrefixWall v2 is **experimental**: it prevents cross-principal prefix-cache hits on backends whose native isolation (`vllm` `cache_salt`, `omlx` `X-oMLX-Cache: off`, `llamacpp` `cache_prompt: false`) or tokenizer templates pass `verify_template_nonce_position()`. It does **not** eliminate batching contention, eviction Prime+Probe timing channels, or backend disk-tier retention bugs. Always run independent integration verification against your pinned backend version before relying on it for sensitive isolation.
 
-1. **Authorized budget invariant:** Given truthful telemetry and accurate declared peaks, the sum of kernel-measured memory plus unmaterialized active reservations never exceeds the configured `unified` or `gpu_wired` ceilings.
-2. **Fail-closed telemetry:** If macOS telemetry sampling fails or goes stale, Sluice refuses new memory-consuming grants (`telemetry_unavailable`) rather than assuming zero usage or normal pressure.
-3. **Zero double-spend on silent disconnects:** Unexpected socket EOF never releases unmaterialized capacity while the peer's kernel process generation (`pid` + `pidversion` + `ri_proc_start_abstime`) is still alive.
-4. **Connection-bound ownership:** One client cannot release another client's lease or crash the daemon with malformed or unbounded frames (strict 64 KiB cap).
-5. **Measured reclaim credit:** A background worker claiming it freed memory never bypasses kernel footprint/wired verification.
-6. **Zero prompt telemetry:** No prompts, embeddings, completions, or user payloads ever pass through the daemon or logs.
+## 3. What Sluice Guarantees (and What It Does Not)
 
-## What Sluice Explicitly Does *Not* Guarantee
+### Demonstrated Guarantees
+1. **Coordinated budget invariant:** Process footprints are sampled strictly before host VM counters (`used_unified`, `wired_bytes`), and GPU wired reservations are tracked independently of CPU RAM growth (`effective_gpu = max(wired_bytes, W_0 + R_gpu)`). Given truthful telemetry and accurate declared peaks, participating workloads cannot exceed configured `unified` or `gpu_wired` ceilings.
+2. **Fail-closed telemetry:** Unavailable pressure telemetry, Rosetta translation (`sysctl.proc_translated=1`), or unreadable process footprints deny new memory-consuming grants rather than assuming healthy state.
+3. **Generation-bound disconnect safety:** Silent EOF drops capacity only on confirmed kernel exit (`ESRCH` / generation mismatch) or after aggregate generation materialization covers all reserved leases; `EPERM`/inspection errors retain charges conservatively.
+4. **Zero prompt telemetry:** No prompts, embeddings, or completions ever enter the daemon, logs, or status output.
 
-- **Non-participating software:** Unmanaged applications (browsers, Electron apps, unleased local models) can still allocate memory unexpectedly. Sluice accounts for their *observed* usage in `used_unified` and `wire_count` and keeps a safety guard band, but cannot prevent an unleased process from spiking mid-run.
-- **Under-declared peaks:** If a client declares `4 GiB` and actually allocates `40 GiB` without applying the returned allocator ceilings, Sluice can only observe the overage once materialized.
-- **Apple kernel panics:** While splitting `recommendedMaxWorkingSetSize` via per-lease `set_wired_limit` reduces wired oversubscription associated with anecdotal `IOGPUMemory.cpp` panics, Apple has not acknowledged a single root cause and Sluice makes no warranty against macOS kernel bugs.
-- **Metal 499,000 handle exhaustion:** `mx.set_cache_limit` bounds cached *bytes*, not live Metal *buffer count*. Use periodic `clear_cache()` (and `set_cache_limit(0)` where workloads fragment heavily) alongside Sluice's `trim` events.
+### Explicit Non-Guarantees
+- **Unmanaged software:** Unleased apps (browsers, Electron apps, unmanaged local models) can allocate memory outside Sluice; Sluice observes them in `used_unified` / `wired_bytes` and holds a guard band, but cannot block them mid-run.
+- **Process-global allocator ceilings:** `mx.set_wired_limit`, `mx.set_memory_limit`, and `torch.mps.set_per_process_memory_fraction` apply per-process, not per-lease; Sluice sets them to the sum across all active leases of that process generation.
+- **macOS kernel bugs & Metal handle count:** Splitting `recommendedMaxWorkingSetSize` reduces wired oversubscription associated with anecdotal `IOGPUMemory.cpp` panics, and `mx.set_cache_limit` bounds cached *bytes* (not live Metal buffer count), but Apple has not acknowledged a single root cause and Sluice makes no kernel-stability warranty.

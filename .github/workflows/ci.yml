@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-macos:
     runs-on: macos-15
@@ -16,11 +19,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install package
-        run: pip install -e .
-      - name: Run unit, property, protocol & daemon fault tests
+      - name: Install package and smoke-test CLI entry point
+        run: |
+          pip install .
+          sluice --help
+          sluice kv --help
+      - name: Run unit, property, protocol, daemon & red-team regression tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
-      - name: Run deterministic 3-process benchmark
+      - name: Run normalized 3-process simulation benchmark
         run: python benchmarks/three_processes.py --mode sim
 
   test-linux-core:
@@ -30,7 +36,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install package
-        run: pip install -e .
+      - name: Install package and smoke-test CLI entry point
+        run: |
+          pip install .
+          sluice --help
       - name: Run platform-independent tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
