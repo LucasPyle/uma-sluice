@@ -32,7 +32,7 @@ from .telemetry import TelemetryProvider, default_telemetry
 from .types import Budgets, Priority, ProcessIdentity
 from .units import require_non_negative_int
 
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 _DARWIN_SUN_PATH_MAX = 103
 
 

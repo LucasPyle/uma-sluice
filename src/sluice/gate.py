@@ -2,6 +2,21 @@
 
 Hardening guarantees:
 - True incremental SSE streaming via `HTTPResponse.read1(65536)` (zero 4 KiB token buffering).
+- Active downstream disconnect propagation during upstream prefill and stalled/streaming SSE
+  responses (`kqueue` `KQ_EV_EOF` on macOS/BSD, `poll` `POLLRDHUP | POLLHUP` on Linux, and
+  bounded 50 ms degraded polling fallback if event registration fails), with strict
+  `resp.close()`-before-`conn.close()` teardown so upstream inference servers receive TCP FIN
+  and broker leases release immediately.
+- Prompt mid-stream cancellation is guaranteed on dedicated-connection streams and best-effort
+  via OS hangup flags (`KQ_EV_EOF` / `POLLRDHUP` / `POLLHUP`) when unread HTTP/1.1 pipelined
+  bytes are queued. By default (`cancel_on_client_eof=True`), receive-side TCP `FIN` from the
+  downstream client is treated as request cancellation; set `cancel_on_client_eof=False` when
+  serving clients that legitimately half-close (`shutdown(SHUT_WR)`) before reading responses.
+- Enforces strict fixed `Content-Length` framing verification: premature upstream EOF with
+  bytes still outstanding increments `errors` and forces `close_connection = True` so
+  downstream HTTP/1.1 keep-alive clients never hang awaiting missing bytes.
+- Supports both per-read upstream inactivity timeouts (`upstream_timeout_s`) and optional
+  absolute end-to-end request duration bounds (`request_deadline_s`).
 - Rejects `Transfer-Encoding` on incoming requests (`HTTP 501` + `Connection: close`) and closes
   connections on early error responses to prevent request smuggling.
 - Enforces DNS-rebinding protection (validates loopback `Host` header when bound to loopback).
@@ -13,18 +28,24 @@ Hardening guarantees:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import hashlib
 import hmac
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import math
 from pathlib import Path
 import posixpath
 import secrets
+import select
+import selectors
 import socket
+import ssl
 import threading
+import time
 from typing import Any
 from urllib.parse import unquote, urlparse
 
@@ -72,8 +93,13 @@ class GateConfig:
     priority: Priority = Priority.INTERACTIVE
     wait_s: float = 10.0
     max_body_bytes: int = 8 * MIB
+    # Per-read upstream inactivity timeout (maximum silent gap between upstream socket reads)
     upstream_timeout_s: float = 300.0
+    # Optional absolute end-to-end upstream request duration bound across headers + full body
+    request_deadline_s: float | None = None
     client_timeout_s: float = 60.0
+    # Treat downstream receive-side TCP FIN/EOF as immediate cancellation (set False for SHUT_WR half-close clients)
+    cancel_on_client_eof: bool = True
     model_config_path: str | Path | None = None
     kv_dtype: str = "bf16"
     calibrated_profile: CalibratedKVProfile | None = None
@@ -149,6 +175,30 @@ def _estimate_request_bytes(cfg: GateConfig, path: str, payload: dict[str, Any])
     return base_uni, base_gpu
 
 
+def _parse_upstream_content_length(resp: http.client.HTTPResponse) -> int | None:
+    """Parse and normalize upstream `Content-Length` headers per RFC 9110 Section 8.6.
+
+    - Returns `None` if no `Content-Length` header was sent.
+    - Accepts duplicate headers or comma-separated lists ONLY when every element is a valid
+      non-negative ASCII integer and all elements are identical (e.g. `8, 8` -> `8`).
+    - Raises `http.client.HTTPException` on malformed or conflicting values (e.g. `8, 12`).
+    """
+    raw_headers = [v for k, v in resp.getheaders() if k.lower() == "content-length"]
+    if not raw_headers:
+        return None
+    parsed_values: set[int] = set()
+    for raw_val in raw_headers:
+        parts = raw_val.split(",")
+        for part in parts:
+            tok = part.strip()
+            if not tok or not tok.isascii() or not tok.isdigit():
+                raise http.client.HTTPException(f"malformed upstream Content-Length: {raw_headers!r}")
+            parsed_values.add(int(tok))
+    if len(parsed_values) != 1:
+        raise http.client.HTTPException(f"conflicting upstream Content-Length values: {raw_headers!r}")
+    return next(iter(parsed_values))
+
+
 def _format_error_body(path: str, code: str, message: str) -> bytes:
     """SDK-compatible local error body (OpenAI or Anthropic shape)."""
     if path == "/v1/messages":
@@ -170,6 +220,432 @@ def _format_error_body(path: str, code: str, message: str) -> bytes:
     return json.dumps(body).encode("utf-8")
 
 
+_DEGRADED_POLL_INTERVAL_S = 0.05
+_POLLRDHUP = getattr(select, "POLLRDHUP", 0)
+
+
+class _ClientDisconnectedError(ConnectionResetError):
+    """Raised when the downstream HTTP client closes its connection while waiting on upstream."""
+
+
+def _socket_has_os_hangup(sock: socket.socket) -> bool:
+    """Check kernel hangup flags (`KQ_EV_EOF` on BSD/macOS, `POLLRDHUP`/`POLLHUP` on Linux)
+    so peer closure is detected even when unread HTTP/1.1 pipelined bytes remain in the buffer.
+    """
+    try:
+        fd = sock.fileno()
+    except OSError:
+        return True
+    if fd < 0:
+        return True
+    if hasattr(select, "kqueue"):
+        kq = select.kqueue()
+        try:
+            kev = select.kevent(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_ONESHOT)
+            evs = kq.control([kev], 1, 0.0)
+            return any(bool(e.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR)) for e in evs)
+        except OSError:
+            return True
+        finally:
+            kq.close()
+    if hasattr(select, "poll"):
+        poller = select.poll()
+        try:
+            poller.register(fd, select.POLLIN | _POLLRDHUP)
+            evs = poller.poll(0)
+            hangup_bits = select.POLLHUP | select.POLLERR | select.POLLNVAL | _POLLRDHUP
+            return any(bool(mask & hangup_bits) for _, mask in evs)
+        except OSError:
+            return True
+    return False
+
+
+def _probe_client_state(client_sock: socket.socket) -> str:
+    """Non-destructively probe downstream client TCP state via non-blocking MSG_PEEK + OS hangup flags.
+
+    Returns:
+      - "disconnected" if the peer sent TCP FIN (EOF) or the socket was reset/closed
+      - "has_data" if unread pipelined bytes are queued and no OS hangup is present (left intact)
+      - "idle" if the connection remains open with no unread bytes
+    """
+    try:
+        if client_sock.fileno() < 0:
+            return "disconnected"
+    except OSError:
+        return "disconnected"
+    prev_timeout = client_sock.gettimeout()
+    try:
+        client_sock.setblocking(False)
+        try:
+            peeked = socket.socket.recv(client_sock, 1, socket.MSG_PEEK)
+            if peeked == b"":
+                return "disconnected"
+            return "disconnected" if _socket_has_os_hangup(client_sock) else "has_data"
+        except (BlockingIOError, InterruptedError):
+            return "idle"
+        except OSError:
+            return "disconnected"
+    except OSError:
+        return "disconnected"
+    finally:
+        try:
+            if client_sock.fileno() >= 0:
+                client_sock.settimeout(prev_timeout)
+        except OSError:
+            pass
+
+
+class _StreamWaiter:
+    """Platform-optimal multiplexer watching upstream I/O readiness and downstream hangup/EOF."""
+
+    def __init__(
+        self,
+        *,
+        upstream_sock: socket.socket,
+        client_sock: socket.socket,
+        watch_client: bool,
+        selector_factory: Callable[[], selectors.BaseSelector] | None = None,
+    ) -> None:
+        self._upstream_sock = upstream_sock
+        self._client_sock = client_sock
+        self._watch_client = watch_client
+        self.degraded_polling = False
+
+        self._kq: Any = None
+        self._poller: Any = None
+        self._sel: selectors.BaseSelector | None = None
+        self._up_fd = upstream_sock.fileno()
+        self._cli_fd: int | None = None
+        self._want_write = False
+
+        if selector_factory is None and hasattr(select, "kqueue"):
+            kq = select.kqueue()
+            try:
+                kq.control([select.kevent(self._up_fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0, 0)
+                if watch_client:
+                    try:
+                        cfd = client_sock.fileno()
+                        if cfd < 0:
+                            raise ValueError("closed client socket")
+                        kq.control(
+                            [select.kevent(cfd, select.KQ_FILTER_READ, select.KQ_EV_ADD | select.KQ_EV_CLEAR)],
+                            0,
+                            0,
+                        )
+                        self._cli_fd = cfd
+                    except (ValueError, OSError):
+                        self.degraded_polling = True
+            except Exception:
+                kq.close()
+                raise
+            self._kq = kq
+        elif selector_factory is None and hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(self._up_fd, select.POLLIN)
+            if watch_client:
+                try:
+                    cfd = client_sock.fileno()
+                    if cfd < 0:
+                        raise ValueError("closed client socket")
+                    poller.register(cfd, select.POLLIN | _POLLRDHUP)
+                    self._cli_fd = cfd
+                except (ValueError, OSError):
+                    self.degraded_polling = True
+            self._poller = poller
+        else:
+            sel = (selector_factory or selectors.DefaultSelector)()
+            try:
+                sel.register(upstream_sock, selectors.EVENT_READ, data="upstream")
+                if watch_client:
+                    try:
+                        if client_sock.fileno() < 0:
+                            raise ValueError("closed client socket")
+                        sel.register(client_sock, selectors.EVENT_READ, data="client")
+                        self._cli_fd = client_sock.fileno()
+                    except (ValueError, OSError):
+                        self.degraded_polling = True
+            except Exception:
+                sel.close()
+                raise
+            self._sel = sel
+
+    def set_upstream_want_write(self, want_write: bool) -> None:
+        if want_write == self._want_write:
+            return
+        if self._kq is not None:
+            old_f = select.KQ_FILTER_WRITE if self._want_write else select.KQ_FILTER_READ
+            new_f = select.KQ_FILTER_WRITE if want_write else select.KQ_FILTER_READ
+            self._kq.control(
+                [
+                    select.kevent(self._up_fd, old_f, select.KQ_EV_DELETE),
+                    select.kevent(self._up_fd, new_f, select.KQ_EV_ADD),
+                ],
+                0,
+                0,
+            )
+        elif self._poller is not None:
+            self._poller.modify(self._up_fd, select.POLLOUT if want_write else select.POLLIN)
+        elif self._sel is not None:
+            self._sel.modify(
+                self._upstream_sock,
+                selectors.EVENT_WRITE if want_write else selectors.EVENT_READ,
+                data="upstream",
+            )
+        self._want_write = want_write
+
+    def wait(self, timeout: float | None) -> bool:
+        """Wait for upstream readiness or downstream disconnect. Returns True if client disconnected."""
+        if self._kq is not None:
+            t = None if timeout is None else max(0.0, timeout)
+            try:
+                kev_list = self._kq.control(None, 2, t)
+            except InterruptedError:
+                return False
+            for kev in kev_list:
+                if self._cli_fd is not None and kev.ident == self._cli_fd:
+                    if kev.flags & (select.KQ_EV_EOF | select.KQ_EV_ERROR):
+                        return True
+                    if kev.data == 0 and _probe_client_state(self._client_sock) == "disconnected":
+                        return True
+            return False
+
+        if self._poller is not None:
+            ms = None if timeout is None else max(0, int(math.ceil(timeout * 1000.0)))
+            try:
+                evs = self._poller.poll(ms)
+            except InterruptedError:
+                return False
+            hangup_bits = select.POLLHUP | select.POLLERR | select.POLLNVAL | _POLLRDHUP
+            for fd, mask in evs:
+                if self._cli_fd is not None and fd == self._cli_fd:
+                    if mask & hangup_bits:
+                        return True
+                    if mask & select.POLLIN:
+                        st = _probe_client_state(self._client_sock)
+                        if st == "disconnected":
+                            return True
+                        if st == "has_data":
+                            if _POLLRDHUP != 0:
+                                self._poller.modify(self._cli_fd, _POLLRDHUP)
+                            else:
+                                try:
+                                    self._poller.unregister(self._cli_fd)
+                                except KeyError:
+                                    pass
+                                self._cli_fd = None
+                                self.degraded_polling = True
+            return False
+
+        assert self._sel is not None
+        t = None if timeout is None else max(0.0, timeout)
+        try:
+            events = self._sel.select(timeout=t)
+        except InterruptedError:
+            return False
+        for key, _ in events:
+            if key.data == "client":
+                st = _probe_client_state(self._client_sock)
+                if st == "disconnected":
+                    return True
+                if st == "has_data":
+                    try:
+                        self._sel.unregister(self._client_sock)
+                    except (KeyError, ValueError, OSError):
+                        pass
+                    self._cli_fd = None
+                    self.degraded_polling = True
+        return False
+
+    def close(self) -> None:
+        if self._kq is not None:
+            self._kq.close()
+            self._kq = None
+        if self._poller is not None:
+            self._poller = None
+        if self._sel is not None:
+            self._sel.close()
+            self._sel = None
+
+
+class _CancellableRawReader(io.RawIOBase):
+    """Raw upstream socket reader that aborts immediately when the downstream client disconnects."""
+
+    def __init__(
+        self,
+        *,
+        raw_io: io.RawIOBase,
+        upstream_sock: socket.socket,
+        client_sock: socket.socket,
+        timeout_s: float | None,
+        abs_deadline: float | None = None,
+        cancel_on_client_eof: bool = True,
+        selector_factory: Callable[[], selectors.BaseSelector] | None = None,
+        on_degraded: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self._raw = raw_io
+        self._upstream_sock = upstream_sock
+        self._client_sock = client_sock
+        self._timeout_s = timeout_s
+        self._abs_deadline = abs_deadline
+        self._cancel_on_client_eof = cancel_on_client_eof
+        self._on_degraded = on_degraded
+        self._degraded_notified = False
+        self._waiter = _StreamWaiter(
+            upstream_sock=upstream_sock,
+            client_sock=client_sock,
+            watch_client=cancel_on_client_eof,
+            selector_factory=selector_factory,
+        )
+        if self._waiter.degraded_polling:
+            self._notify_degraded()
+
+    def _notify_degraded(self) -> None:
+        if not self._degraded_notified:
+            self._degraded_notified = True
+            if self._on_degraded is not None:
+                self._on_degraded()
+
+    @property
+    def degraded_polling(self) -> bool:
+        return self._waiter.degraded_polling
+
+    def readable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self._raw.fileno()
+
+    def _effective_deadline(self, read_start: float) -> tuple[float | None, bool]:
+        """Return `(deadline_monotonic, is_request_deadline)` combining inactivity and total deadlines."""
+        inact = (
+            read_start + self._timeout_s
+            if self._timeout_s is not None and self._timeout_s > 0
+            else None
+        )
+        if inact is not None and self._abs_deadline is not None:
+            if self._abs_deadline <= inact:
+                return self._abs_deadline, True
+            return inact, False
+        if self._abs_deadline is not None:
+            return self._abs_deadline, True
+        return inact, False
+
+    def readinto(self, b: Any) -> int:
+        self._checkClosed()
+        now = time.monotonic()
+        if self._abs_deadline is not None and now >= self._abs_deadline:
+            raise TimeoutError("upstream request deadline exceeded")
+        deadline, is_req_deadline = self._effective_deadline(now)
+
+        prev_up_timeout = self._upstream_sock.gettimeout()
+        self._upstream_sock.setblocking(False)
+        try:
+            while True:
+                if self._cancel_on_client_eof:
+                    if _probe_client_state(self._client_sock) == "disconnected":
+                        raise _ClientDisconnectedError("downstream client closed connection")
+
+                want_write = False
+                try:
+                    return self._upstream_sock.recv_into(b)
+                except ssl.SSLWantWriteError:
+                    want_write = True
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    want_write = False
+                except InterruptedError:
+                    continue
+
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            "upstream request deadline exceeded" if is_req_deadline else "upstream read timed out"
+                        )
+                else:
+                    remaining = None
+
+                wait_s = remaining
+                if self._cancel_on_client_eof and self._waiter.degraded_polling:
+                    self._notify_degraded()
+                    wait_s = (
+                        _DEGRADED_POLL_INTERVAL_S
+                        if remaining is None
+                        else min(_DEGRADED_POLL_INTERVAL_S, remaining)
+                    )
+
+                self._waiter.set_upstream_want_write(want_write)
+                client_eof = self._waiter.wait(timeout=wait_s)
+                if self._waiter.degraded_polling:
+                    self._notify_degraded()
+                if client_eof and self._cancel_on_client_eof:
+                    raise _ClientDisconnectedError("downstream client closed connection")
+
+                if deadline is not None and time.monotonic() >= deadline:
+                    # One final non-blocking upstream attempt before raising timeout
+                    try:
+                        return self._upstream_sock.recv_into(b)
+                    except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError, InterruptedError):
+                        raise TimeoutError(
+                            "upstream request deadline exceeded" if is_req_deadline else "upstream read timed out"
+                        ) from None
+        finally:
+            try:
+                if self._upstream_sock.fileno() >= 0:
+                    self._upstream_sock.settimeout(prev_up_timeout)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self._waiter.close()
+        finally:
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
+
+class _CancellableHTTPResponse(http.client.HTTPResponse):
+    """HTTPResponse backed by `_CancellableRawReader` for immediate downstream EOF propagation."""
+
+    def __init__(
+        self,
+        sock: socket.socket,
+        debuglevel: int = 0,
+        method: str | None = None,
+        url: str | None = None,
+        *,
+        client_sock: socket.socket,
+        timeout_s: float | None,
+        abs_deadline: float | None = None,
+        cancel_on_client_eof: bool = True,
+        on_degraded: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
+        orig_fp = self.fp
+        raw_io = sock.makefile("rb", buffering=0)
+        try:
+            cancellable_raw = _CancellableRawReader(
+                raw_io=raw_io,
+                upstream_sock=sock,
+                client_sock=client_sock,
+                timeout_s=timeout_s,
+                abs_deadline=abs_deadline,
+                cancel_on_client_eof=cancel_on_client_eof,
+                on_degraded=on_degraded,
+            )
+            self.fp = io.BufferedReader(cancellable_raw, io.DEFAULT_BUFFER_SIZE)
+        except Exception:
+            raw_io.close()
+            raise
+        else:
+            if orig_fp is not None:
+                orig_fp.close()
+
+
 class SluiceGateServer:
     """Threaded HTTP reverse-proxy gate enforcing Sluice leases and RFC 9110 503 retries."""
 
@@ -183,6 +659,10 @@ class SluiceGateServer:
             )
         if config.request_gpu_bytes is not None and config.request_gpu_bytes > config.request_memory_bytes:
             raise ValueError("request_gpu_bytes cannot exceed request_memory_bytes")
+        if config.request_deadline_s is not None and (
+            not math.isfinite(config.request_deadline_s) or config.request_deadline_s <= 0
+        ):
+            raise ValueError("request_deadline_s must be a positive finite number or None")
         # Validate model_config_path eagerly at startup instead of silently falling back later
         if config.model_config_path is not None:
             estimate_kv_from_file(config.model_config_path, tokens=1024, kv_dtype=config.kv_dtype)
@@ -196,7 +676,15 @@ class SluiceGateServer:
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._stats_lock = threading.Lock()
-        self.stats: dict[str, int] = {"requests": 0, "admitted": 0, "denied_503": 0, "rejected_403": 0, "errors": 0}
+        self.stats: dict[str, int] = {
+            "requests": 0,
+            "admitted": 0,
+            "denied_503": 0,
+            "rejected_403": 0,
+            "client_aborts": 0,
+            "degraded_poll_fallbacks": 0,
+            "errors": 0,
+        }
 
     def _inc(self, key: str) -> None:
         with self._stats_lock:
@@ -255,20 +743,88 @@ class SluiceGateServer:
                         return False
                 return True
 
-            def _open_upstream(self) -> http.client.HTTPConnection:
+            def _open_upstream(self, abs_deadline: float | None) -> http.client.HTTPConnection:
+                client_sock = self.connection
+                inact_timeout_s = gate.config.upstream_timeout_s
+                cancel_eof = gate.config.cancel_on_client_eof
+                connect_timeout_s = inact_timeout_s
+                if abs_deadline is not None:
+                    rem = abs_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("upstream request deadline exceeded")
+                    bounded_rem = max(0.005, rem)
+                    connect_timeout_s = min(inact_timeout_s, bounded_rem) if inact_timeout_s > 0 else bounded_rem
+
+                def _mark_degraded() -> None:
+                    gate._inc("degraded_poll_fallbacks")
+
+                class _BoundResponse(_CancellableHTTPResponse):
+                    def __init__(
+                        self,
+                        sock: socket.socket,
+                        debuglevel: int = 0,
+                        method: str | None = None,
+                        url: str | None = None,
+                    ) -> None:
+                        super().__init__(
+                            sock,
+                            debuglevel=debuglevel,
+                            method=method,
+                            url=url,
+                            client_sock=client_sock,
+                            timeout_s=inact_timeout_s,
+                            abs_deadline=abs_deadline,
+                            cancel_on_client_eof=cancel_eof,
+                            on_degraded=_mark_degraded,
+                        )
+
                 if gate._upstream_scheme == "https":
-                    return http.client.HTTPSConnection(
+                    conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                         gate._upstream_host,
                         gate._upstream_port,
-                        timeout=gate.config.upstream_timeout_s,
+                        timeout=connect_timeout_s,
                     )
-                return http.client.HTTPConnection(
-                    gate._upstream_host,
-                    gate._upstream_port,
-                    timeout=gate.config.upstream_timeout_s,
-                )
+                else:
+                    conn = http.client.HTTPConnection(
+                        gate._upstream_host,
+                        gate._upstream_port,
+                        timeout=connect_timeout_s,
+                    )
+                conn.response_class = _BoundResponse
+                return conn
+
+            def _apply_downstream_write_deadline(
+                self,
+                abs_deadline: float | None,
+                orig_timeout: float | None,
+            ) -> None:
+                if abs_deadline is None:
+                    return
+                rem = abs_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("request deadline exceeded during downstream write")
+                eff_timeout = rem if orig_timeout is None else min(orig_timeout, rem)
+                self.connection.settimeout(max(0.005, eff_timeout))
+
+            def _write_downstream(
+                self,
+                data: bytes,
+                abs_deadline: float | None = None,
+                orig_timeout: float | None = None,
+            ) -> None:
+                self._apply_downstream_write_deadline(abs_deadline, orig_timeout)
+                try:
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError) as exc:
+                    raise _ClientDisconnectedError("downstream client disconnected during write") from exc
 
             def _proxy_pass_through(self, method: str, target_path: str, raw_body: bytes | None, extra_headers: dict[str, str] | None = None) -> None:
+                if gate.config.cancel_on_client_eof and _probe_client_state(self.connection) == "disconnected":
+                    gate._inc("client_aborts")
+                    self.close_connection = True
+                    return
+
                 fwd_headers: dict[str, str] = {}
                 for k, v in self.headers.items():
                     if k.lower() not in _HOP_BY_HOP_HEADERS:
@@ -278,15 +834,30 @@ class SluiceGateServer:
                 if raw_body is not None:
                     fwd_headers["Content-Length"] = str(len(raw_body))
 
-                conn = self._open_upstream()
+                abs_deadline = (
+                    time.monotonic() + gate.config.request_deadline_s
+                    if gate.config.request_deadline_s is not None
+                    else None
+                )
+                orig_client_timeout = self.connection.gettimeout()
+                conn: http.client.HTTPConnection | None = None
+                resp: http.client.HTTPResponse | None = None
                 headers_sent = False
                 try:
+                    conn = self._open_upstream(abs_deadline)
                     conn.request(method, target_path, body=raw_body, headers=fwd_headers)
                     resp = conn.getresponse()
-                    self.send_response(resp.status, resp.reason)
+
                     is_chunked = False
-                    resp_len = resp.getheader("Content-Length")
-                    no_body = resp.status in (204, 304)
+                    no_body = resp.status in (204, 304) or method.upper() == "HEAD"
+                    parsed_cl: int | None = None
+                    if not resp.chunked:
+                        parsed_cl = _parse_upstream_content_length(resp)
+                    expected_len: int | None = None if no_body else parsed_cl
+
+                    self._apply_downstream_write_deadline(abs_deadline, orig_client_timeout)
+                    headers_sent = True
+                    self.send_response(resp.status, resp.reason)
                     for k, v in resp.getheaders():
                         kl = k.lower()
                         if kl in _HOP_BY_HOP_HEADERS or kl in ("date", "server"):
@@ -294,40 +865,78 @@ class SluiceGateServer:
                         self.send_header(k, v)
                     if no_body:
                         self.send_header("Content-Length", "0")
-                    elif resp_len is not None:
-                        self.send_header("Content-Length", resp_len)
+                    elif expected_len is not None:
+                        self.send_header("Content-Length", str(expected_len))
                     else:
                         self.send_header("Transfer-Encoding", "chunked")
                         is_chunked = True
-                    self.end_headers()
-                    headers_sent = True
+                    try:
+                        self.end_headers()
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        raise _ClientDisconnectedError("downstream client disconnected during headers") from exc
 
                     if not no_body:
+                        bytes_forwarded = 0
                         while True:
+                            if expected_len is not None:
+                                remaining_bytes = expected_len - bytes_forwarded
+                                if remaining_bytes <= 0:
+                                    break
+                                read_size = min(65536, remaining_bytes)
+                            else:
+                                read_size = 65536
                             # read1() forwards each SSE chunk IMMEDIATELY without waiting to fill 4 KiB!
-                            chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)
+                            chunk = resp.read1(read_size) if hasattr(resp, "read1") else resp.read(min(4096, read_size))
                             if not chunk:
                                 break
+                            bytes_forwarded += len(chunk)
                             if is_chunked:
-                                self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                                self._write_downstream(
+                                    f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n",
+                                    abs_deadline=abs_deadline,
+                                    orig_timeout=orig_client_timeout,
+                                )
                             else:
-                                self.wfile.write(chunk)
-                            self.wfile.flush()
+                                self._write_downstream(
+                                    chunk,
+                                    abs_deadline=abs_deadline,
+                                    orig_timeout=orig_client_timeout,
+                                )
+                        if expected_len is not None and bytes_forwarded < expected_len:
+                            raise http.client.IncompleteRead(b"", expected_len - bytes_forwarded)
+                        if not resp.chunked and getattr(resp, "length", None) not in (None, 0):
+                            raise http.client.IncompleteRead(b"", int(resp.length))
                         if is_chunked:
-                            self.wfile.write(b"0\r\n\r\n")
-                            self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                            self._write_downstream(
+                                b"0\r\n\r\n",
+                                abs_deadline=abs_deadline,
+                                orig_timeout=orig_client_timeout,
+                            )
+                except _ClientDisconnectedError:
+                    gate._inc("client_aborts")
                     self.close_connection = True
-                except OSError as exc:
+                except (OSError, http.client.HTTPException) as exc:
                     gate._inc("errors")
                     self.close_connection = True
                     if not headers_sent:
                         try:
+                            if self.connection.fileno() >= 0:
+                                self.connection.settimeout(orig_client_timeout)
                             self._send_json(502, _format_error_body(target_path, "upstream_unavailable", f"Upstream error: {exc}"), close=True)
                         except OSError:
                             pass
                 finally:
-                    conn.close()
+                    try:
+                        if self.connection.fileno() >= 0:
+                            self.connection.settimeout(orig_client_timeout)
+                    except OSError:
+                        pass
+                    try:
+                        if resp is not None:
+                            resp.close()
+                    finally:
+                        if conn is not None:
+                            conn.close()
 
             def do_GET(self) -> None:
                 if not self._check_host():

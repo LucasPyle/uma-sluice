@@ -360,6 +360,9 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         request_gpu_bytes=parse_bytes(args.request_gpu) if args.request_gpu else None,
         priority=Priority.parse(args.priority),
         wait_s=_parse_duration_s(args.wait),
+        upstream_timeout_s=_parse_duration_s(args.upstream_timeout),
+        request_deadline_s=_parse_duration_s(args.request_deadline) if args.request_deadline else None,
+        cancel_on_client_eof=not args.no_cancel_on_client_eof,
         model_config_path=args.model_config,
         kv_dtype=args.kv_dtype,
         calibrated_profile=cal_profile,
@@ -479,6 +482,9 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--request-gpu", default=None, help="Base GPU wired reservation per request")
     pg.add_argument("--priority", default="interactive", help="interactive|standard|batch|background")
     pg.add_argument("--wait", default="10s", help="Max queue wait before returning 503 Retry-After")
+    pg.add_argument("--upstream-timeout", default="300s", help="Per-read upstream inactivity timeout (e.g. 300s)")
+    pg.add_argument("--request-deadline", default=None, help="Optional absolute end-to-end upstream request deadline (e.g. 600s)")
+    pg.add_argument("--no-cancel-on-client-eof", action="store_true", help="Allow TCP half-closed (SHUT_WR) clients instead of cancelling on receive-side EOF")
     pg.add_argument("--model-config", default=None, help="Optional config.json for token-aware KV pricing")
     pg.add_argument("--kv-dtype", default="bf16", help="KV dtype for config.json pricing")
     pg.add_argument("--calibrated-profile", default=None, help="Profile key from sluice calibrate registry")

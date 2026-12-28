@@ -82,7 +82,7 @@ flowchart LR
 
 ```text
 $ sluice doctor
-uma-sluice doctor (0.2.1)
+uma-sluice doctor (0.2.2)
   Chip         : Apple M5 Max (arm64 · macOS-27.3.1-arm64)
   RAM          : 128.00 GiB (used 48.20 GiB, wired 5.44 GiB)
   Pressure     : NORMAL (thermal=NOMINAL, level_pct=91, swap=16.4 MiB)
@@ -92,7 +92,7 @@ uma-sluice doctor (0.2.1)
   Daemon live  : True
 
 $ sluice watch
-uma-sluice 0.2.1  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
+uma-sluice 0.2.2  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
   UNIFIED  [████████████░░░░░░░░░░░░]  54.2 GiB / 112.0 GiB  (avail 53.8 GiB, guard 4.0 GiB)
   GPU WIRE [██████████░░░░░░░░░░░░░░]  36.0 GiB /  92.2 GiB  (avail 54.2 GiB, guard 2.0 GiB)
   ACTIVE LEASES (2) · QUEUED (0) · GRANTS 42 · RECLAIMS 6
