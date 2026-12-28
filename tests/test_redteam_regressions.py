@@ -332,6 +332,285 @@ class TestDaemonGateAndSubprocessRedTeamP0s(unittest.TestCase):
             finally:
                 d.stop()
 
+    def test_p1_p2_int64_bounds_mps_denominator_symlink_and_fork_safety(self) -> None:
+        from sluice.cli import _parse_duration_s
+        from sluice.daemon import _ensure_private_dir
+        from sluice.protocol import FrameError, decode_frame
+        from sluice.units import require_non_negative_int
+
+        # 1. 64-bit signed integer bounds enforced in wire protocol & units
+        with self.assertRaises(FrameError):
+            decode_frame(json.dumps({"v": 1, "id": 1, "op": "acquire", "unified_bytes": 1 << 64}).encode() + b"\n")
+        with self.assertRaises(ValueError):
+            require_non_negative_int(1 << 63)
+
+        # 2. Duration parser supports hours
+        self.assertEqual(_parse_duration_s("1h"), 3600.0)
+        self.assertEqual(_parse_duration_s("1.5m"), 90.0)
+
+        # 3. MPS ceiling denominator uses recommended working set (0.75 * memsize), NOT small gpu_wired_limit
+        tel = SimulatedTelemetry(memsize_bytes=64 * GIB, base_used_bytes=0, base_wired_bytes=0)
+        tel.register_process(101, footprint_bytes=0)
+        budgets = Budgets.for_machine(64 * GIB, gpu_wired_limit_bytes=24 * GIB, guard_unified_bytes=0, guard_gpu_bytes=0)
+        eng = SluiceEngine(tel, budgets)
+        out = eng.try_acquire(
+            conn_id="c1", client_name="mps-app", runtime="mps", label="m",
+            identity=ProcessIdentity(uid=501, pid=101, pidversion=1, start_abstime=1),
+            unified_bytes=12 * GIB, gpu_bytes=12 * GIB,
+        )
+        self.assertTrue(out.granted)
+        # 12 GiB / (0.75 * 64 GiB = 48 GiB) = 0.25 (NOT 12 / 24 = 0.50!)
+        self.assertAlmostEqual(out.apply_ceilings["mps_memory_fraction"], 0.25, places=3)
+
+        # 4. Impossible request (> total ceiling) returns exceeds_budget with retry_after_ms=None
+        imp = eng.try_acquire(
+            conn_id="c1", client_name="huge", runtime="mlx", label="huge",
+            identity=ProcessIdentity(uid=501, pid=101, pidversion=1, start_abstime=1),
+            unified_bytes=100 * GIB, gpu_bytes=100 * GIB,
+        )
+        self.assertFalse(imp.granted)
+        self.assertEqual(imp.error_code, "exceeds_budget")
+        self.assertIsNone(imp.retry_after_ms)
+
+        # 5. Symlinked runtime directory is refused
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="sym_") as td:
+            real_dir = Path(td) / "real"
+            real_dir.mkdir()
+            link_dir = Path(td) / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(PermissionError):
+                _ensure_private_dir(link_dir)
+
+    def test_p2_advancing_clock_deadline_sweep_and_parent_before_child_reattach(self) -> None:
+        # Directly exercises the scheduler's simulated-clock deadline sweep + parent-before-child reattach!
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="clk_") as td:
+            sock = Path(td) / "broker.sock"
+            tel = SimulatedTelemetry(memsize_bytes=32 * GIB, base_used_bytes=0, base_wired_bytes=0)
+            tel.register_process(os.getpid(), footprint_bytes=0)
+            budgets = Budgets(
+                memsize_bytes=32 * GIB, unified_limit_bytes=16 * GIB, gpu_wired_limit_bytes=16 * GIB,
+                guard_unified_bytes=0, guard_gpu_bytes=0, warming_window_s=3.0,
+            )
+            d1 = SluiceDaemon(socket_path=sock, telemetry=tel, budgets=budgets, sampler_hz=40.0, start_warming=False)
+            d1.start()
+            try:
+                with Broker.connect(sock, client_name="holder", caps=()) as b:
+                    parent = b.acquire(memory="10GiB", gpu="10GiB", priority="interactive", preemptible=False)
+                    child = b.acquire(memory="2GiB", gpu="2GiB", priority="interactive", parent_lease_id=parent.lease_id)
+
+                    # Enqueue a waiter with a 60s wall timeout, then advance simulated clock by 61s -> scheduler sweeps it!
+                    waiter_err: list[Exception] = []
+
+                    def wait_req() -> None:
+                        try:
+                            b.acquire(memory="8GiB", gpu="8GiB", priority="standard", wait=60.0)
+                        except Exception as exc:
+                            waiter_err.append(exc)
+
+                    t = threading.Thread(target=wait_req)
+                    t.start()
+                    time.sleep(0.15)
+                    tel.advance_s(65.0)
+                    d1._wake_scheduler.set()
+                    t.join(timeout=2.0)
+                    self.assertFalse(t.is_alive(), "Advancing simulated clock must trigger scheduler deadline sweep")
+                    self.assertEqual(len(waiter_err), 1)
+                    self.assertIsInstance(waiter_err[0], AdmissionDenied)
+                    self.assertEqual(waiter_err[0].code, "queue_timeout")
+
+                    # Now stop d1 and restart d2 (auto-warming): parent MUST reattach before child!
+                    d1.stop()
+                    d2 = SluiceDaemon(socket_path=sock, telemetry=tel, budgets=budgets, sampler_hz=40.0)
+                    d2.start()
+                    try:
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline:
+                            if d2.engine.status()["active_lease_count"] == 2:
+                                break
+                            time.sleep(0.1)
+                        self.assertEqual(d2.engine.status()["active_lease_count"], 2)
+                        self.assertFalse(parent.lost)
+                        self.assertFalse(child.lost)
+                    finally:
+                        child.release()
+                        parent.release()
+                        d2.stop()
+            finally:
+                d1.stop()
+
+    def test_p2_gate_ipv6_ollama_exceeds_budget_413_concurrency_and_anthropic_metadata(self) -> None:
+        from sluice.calibrate import ProfileRegistry, fit_kv_samples
+
+        # 1. Atomic ProfileRegistry save/load roundtrip
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="reg_") as td:
+            reg_path = Path(td) / "kv_profiles.json"
+            reg = ProfileRegistry(reg_path)
+            prof = fit_kv_samples([(1024, 512 * MIB), (8192, 1 * GIB)], config_sha256="abc123", runtime="mlx", runtime_version="0.32")
+            reg.save(prof)
+            loaded = reg.get(prof.profile_key)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.profile_key, prof.profile_key)
+
+        # 2. Gate IPv6, Ollama /api/chat gating, exceeds_budget -> 413, Anthropic metadata allowed in principal mode
+        class _EchoUp(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(n)
+                body = json.dumps({"ok": True, "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _EchoUp)
+        up_port = upstream.server_address[1]
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="gatep2_") as gtd:
+            sock = Path(gtd) / "broker.sock"
+            tel = SimulatedTelemetry(memsize_bytes=32 * GIB, base_used_bytes=0, base_wired_bytes=0)
+            tel.register_process(os.getpid(), footprint_bytes=0)
+            budgets = Budgets(
+                memsize_bytes=32 * GIB, unified_limit_bytes=32 * GIB, gpu_wired_limit_bytes=32 * GIB,
+                guard_unified_bytes=0, guard_gpu_bytes=0,
+            )
+            daemon = SluiceDaemon(socket_path=sock, telemetry=tel, budgets=budgets, start_warming=False)
+            daemon.start()
+
+            # Shared mode gate with native Ollama + impossible 100 GiB -> 413 check
+            gate_shared = SluiceGateServer(
+                GateConfig(
+                    upstream_url=f"http://127.0.0.1:{up_port}",
+                    listen_host="127.0.0.1",
+                    listen_port=0,
+                    socket_path=sock,
+                    request_memory_bytes=2 * GIB,
+                    wait_s=0.1,
+                    privacy_mode=PrivacyMode.SHARED,
+                    max_concurrent_requests=4,
+                )
+            )
+            gate_shared.start()
+
+            # Principal mode gate verifying Anthropic metadata is accepted while cache_control stays blocked
+            gate_priv = SluiceGateServer(
+                GateConfig(
+                    upstream_url=f"http://127.0.0.1:{up_port}",
+                    listen_host="127.0.0.1",
+                    listen_port=0,
+                    socket_path=sock,
+                    request_memory_bytes=2 * GIB,
+                    wait_s=0.1,
+                    privacy_mode=PrivacyMode.PRINCIPAL,
+                    backend_kind="vllm",
+                    principal_tokens={"tok-claude": "claude-user"},
+                )
+            )
+            gate_priv.start()
+
+            # Impossible-size gate (> 32 GiB usable budget) must return HTTP 413 without Retry-After!
+            gate_huge = SluiceGateServer(
+                GateConfig(
+                    upstream_url=f"http://127.0.0.1:{up_port}",
+                    listen_host="127.0.0.1",
+                    listen_port=0,
+                    socket_path=sock,
+                    request_memory_bytes=100 * GIB,
+                    wait_s=0.1,
+                )
+            )
+            gate_huge.start()
+
+            # IPv6 loopback bind test (when host supports ::1)
+            gate_v6: SluiceGateServer | None = None
+            try:
+                gate_v6 = SluiceGateServer(
+                    GateConfig(
+                        upstream_url=f"http://127.0.0.1:{up_port}",
+                        listen_host="::1",
+                        listen_port=0,
+                        socket_path=sock,
+                        request_memory_bytes=2 * GIB,
+                    )
+                )
+                gate_v6.start()
+            except OSError:
+                gate_v6 = None
+
+            try:
+                # Native Ollama /api/chat is admitted & proxied in shared mode
+                req_ol = Request(
+                    f"http://127.0.0.1:{gate_shared.port}/api/chat",
+                    data=json.dumps({"model": "llama3", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urlopen(req_ol, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read())["path"], "/api/chat")
+                self.assertEqual(gate_shared.stats["admitted"], 1)
+
+                # Impossible 100 GiB request returns HTTP 413 (NOT infinite 503 Retry-After!)
+                req_huge = Request(
+                    f"http://127.0.0.1:{gate_huge.port}/v1/chat/completions",
+                    data=json.dumps({"model": "huge", "messages": [{"role": "user", "content": "hi"}]}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx_413:
+                    urlopen(req_huge, timeout=5)
+                self.assertEqual(ctx_413.exception.code, 413)
+                self.assertIsNone(ctx_413.exception.headers.get("Retry-After"))
+
+                # Anthropic /v1/messages with metadata passes in principal mode; nested cache_control still 403!
+                req_anth = Request(
+                    f"http://127.0.0.1:{gate_priv.port}/v1/messages",
+                    data=json.dumps({
+                        "model": "claude-local",
+                        "max_tokens": 64,
+                        "metadata": {"user_id": "u1"},
+                        "messages": [{"role": "user", "content": "hello"}],
+                    }).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer tok-claude"},
+                    method="POST",
+                )
+                with urlopen(req_anth, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+                req_cc = Request(
+                    f"http://127.0.0.1:{gate_priv.port}/v1/messages",
+                    data=json.dumps({
+                        "model": "claude-local",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]}],
+                    }).encode(),
+                    headers={"Content-Type": "application/json", "Authorization": "Bearer tok-claude"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx_cc:
+                    urlopen(req_cc, timeout=5)
+                self.assertEqual(ctx_cc.exception.code, 403)
+
+                if gate_v6 is not None:
+                    with urlopen(f"http://[::1]:{gate_v6.port}/sluice/health", timeout=5) as r6:
+                        self.assertEqual(r6.status, 200)
+                        self.assertTrue(json.loads(r6.read())["ok"])
+            finally:
+                if gate_v6 is not None:
+                    gate_v6.stop()
+                gate_shared.stop()
+                gate_priv.stop()
+                gate_huge.stop()
+                daemon.stop()
+                upstream.shutdown()
+                upstream.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

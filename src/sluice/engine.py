@@ -283,7 +283,7 @@ class SluiceEngine:
         """Compute process-wide allocator ceilings as the sum across all active leases of `gk`."""
         uni_sum = sum(l.unified_bytes for l in self._leases.values() if _gen_key(l.identity) == gk)
         gpu_sum = sum(l.current_gpu_limit_bytes for l in self._leases.values() if _gen_key(l.identity) == gk)
-        rec_max = max(1, self.budgets.gpu_wired_limit_bytes)
+        rec_max = max(1, self.budgets.effective_mps_denominator_bytes)
         mps_frac = round(min(1.0, max(0.0, gpu_sum / rec_max)), 4) if gpu_sum > 0 else 0.0
         return {
             "mlx_wired_limit_bytes": gpu_sum,
@@ -449,6 +449,23 @@ class SluiceEngine:
             u_uni, u_gpu = self._unmaterialized_locked(s, gen_fps)
             uni_ceiling = self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes
             gpu_ceiling = self.budgets.gpu_wired_limit_bytes - self.budgets.guard_gpu_bytes
+            if req_uni > uni_ceiling or req_gpu > gpu_ceiling:
+                self._denials_total += 1
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="exceeds_budget",
+                    error_message=(
+                        f"Requested unified={req_uni}, gpu={req_gpu} exceeds total usable ceiling "
+                        f"unified={uni_ceiling}, gpu={gpu_ceiling}"
+                    ),
+                    retry_after_ms=None,
+                    detail={
+                        "requested_unified_bytes": req_uni,
+                        "requested_gpu_bytes": req_gpu,
+                        "usable_unified_ceiling_bytes": uni_ceiling,
+                        "usable_gpu_ceiling_bytes": gpu_ceiling,
+                    },
+                )
 
             projected_uni = s.used_unified_bytes + u_uni + req_uni
             projected_gpu = s.wired_bytes + u_gpu + req_gpu

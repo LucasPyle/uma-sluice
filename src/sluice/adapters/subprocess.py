@@ -135,6 +135,15 @@ def run_leased_command(
                 retry = f" (retry_after={exc.retry_after_ms}ms)" if exc.retry_after_ms else ""
                 print(f"sluice: admission denied [{exc.code}]: {exc.message}{retry}", file=sys.stderr)
                 return EXIT_DENIED
+            except BaseException:
+                if w_fd >= 0:
+                    try:
+                        os.close(w_fd)
+                    except OSError:
+                        pass
+                    w_fd = -1
+                _terminate_and_reap(proc, grace_s=1.0)
+                raise
 
             with lease:
                 # Release the pre-exec gate so the child immediately execs the real workload

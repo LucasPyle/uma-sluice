@@ -8,7 +8,7 @@ UTF-8 JSON (**NDJSON**).
 
 - **Encoding:** UTF-8 JSON object per line, terminated by `\n` (0x0A).
 - **Maximum frame size:** `65536` bytes (`64 KiB`), enforced unconditionally in both directions.
-- **Byte quantities:** All memory and budget fields are non-negative integer bytes.
+- **Byte quantities:** All memory and budget fields are non-negative signed 64-bit integer bytes (`0 <= n <= 2^63 - 1`); all integers in frames are bounded to signed 64-bit range.
 - **Version:** Every message includes `"v": 1`.
 - **Correlation:** Client requests include `"id"` (`int` or `str`). The server echoes `"id"` on replies. Server-pushed asynchronous events omit `"id"` and carry `"event"`.
 - **Non-blocking queued acquire:** Waiting `acquire` calls do not block the connection reader; `release`, `reclaimed`, and `status` continue to be processed on the same connection while another request waits in the priority queue.
@@ -39,7 +39,7 @@ Reply includes `server` (`uma-sluice/0.2.0`), `epoch`, `state` (`ready` | `warmi
 - Grant reply returns `lease_id`, `reattach_token` (64 hex chars), `epoch`, and `apply` (process-wide allocator ceilings summed across active leases for that process generation).
 
 Error codes:
-`bad_frame`, `unknown_op`, `invalid_request`, `insufficient_memory`, `memory_pressure`, `thermal_pressure`, `telemetry_unavailable`, `warming`, `queue_timeout`, `lease_not_found`, `invalid_parent_lease`, `unauthorized_target_pid`, `too_many_clients`, `frame_too_large`.
+`bad_frame`, `unknown_op`, `invalid_request`, `exceeds_budget`, `insufficient_memory`, `memory_pressure`, `thermal_pressure`, `telemetry_unavailable`, `warming`, `queue_timeout`, `lease_not_found`, `invalid_parent_lease`, `unauthorized_target_pid`, `too_many_clients`, `frame_too_large`.
 
 ### `reattach`
 Re-registers an active lease during the post-restart `warming` window using `lease_id`, `reattach_token`, `unified_bytes`, `gpu_bytes`, `priority`, `preemptible`, `killable`, `label`, and optional `parent_lease_id` / `target_pid`. Enforces configured budgets and captures current process footprint as a conservative baseline.

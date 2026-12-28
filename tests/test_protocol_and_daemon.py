@@ -54,15 +54,26 @@ class TestDaemonAndProtocol(unittest.TestCase):
         s.connect(str(self.sock_path))
         f = s.makefile("rwb", buffering=0)
         lease_id = ""
+        child_lease_id = ""
         try:
             for raw in lines:
-                payload = raw.replace("$LEASE_ID", lease_id)
+                payload = raw.replace("$LEASE_ID", lease_id).replace("$CHILD_LEASE_ID", child_lease_id)
                 f.write((payload + "\n").encode("utf-8"))
                 resp = json.loads(f.readline().decode("utf-8"))
-                self.assertTrue(resp["ok"], f"failed step {payload}: {resp}")
-                if "lease_id" in resp and not lease_id:
-                    lease_id = resp["lease_id"]
+                req_obj = json.loads(payload)
+                if req_obj.get("label") == "impossible-1tib":
+                    self.assertFalse(resp["ok"])
+                    self.assertEqual(resp["error"]["code"], "exceeds_budget")
+                else:
+                    self.assertTrue(resp["ok"], f"failed step {payload}: {resp}")
+                    if "lease_id" in resp:
+                        if not lease_id:
+                            lease_id = resp["lease_id"]
+                        elif not child_lease_id:
+                            child_lease_id = resp["lease_id"]
             self.assertTrue(lease_id.startswith("L_"))
+            self.assertTrue(child_lease_id.startswith("L_"))
+            self.assertEqual(self.daemon.engine.status()["active_lease_count"], 0)
         finally:
             f.close()
             s.close()

@@ -7,6 +7,21 @@ from typing import Any
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 65_536  # 64 KiB hard cap, always enforced
+_MIN_INT64 = -(1 << 63)
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _validate_int64_bounds(obj: Any) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+        elif type(cur) is int:
+            if cur < _MIN_INT64 or cur > _MAX_INT64:
+                raise FrameError("bad_frame", f"integer out of 64-bit range: {cur}")
 
 
 class FrameError(ValueError):
@@ -47,8 +62,10 @@ def decode_frame(raw_line: bytes) -> dict[str, Any]:
         raise FrameError("bad_frame", "frame must be a JSON object")
 
     req_id = obj.get("id")
-    if req_id is not None and not isinstance(req_id, (int, str)) or isinstance(req_id, bool):
+    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (int, str))):
         raise FrameError("bad_frame", "id must be int or str")
+
+    _validate_int64_bounds(obj)
 
     ver = obj.get("v", PROTOCOL_VERSION)
     if isinstance(ver, bool) or ver != PROTOCOL_VERSION:

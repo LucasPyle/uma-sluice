@@ -22,13 +22,26 @@ import socket
 import threading
 import time
 from typing import Any, Callable
+import weakref
 
 from .adapters.mlx import apply_mlx_ceilings, trim_mlx_cache, unwire_mlx
 from .adapters.mps import apply_mps_ceilings, trim_mps_cache
 from .daemon import default_socket_path
 from .protocol import FrameError, MAX_FRAME_BYTES, decode_frame, encode_frame
+from .telemetry import default_telemetry
 from .types import AdmissionDenied, BrokerUnavailable, Priority, ReclaimLevel, SluiceError
 from .units import GIB, parse_bytes, require_non_negative_int
+
+_LIVE_BROKERS: weakref.WeakSet[Broker] = weakref.WeakSet()
+
+
+def _after_fork_child() -> None:
+    for b in list(_LIVE_BROKERS):
+        b._reset_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_child)
 
 ReclaimHandler = Callable[[dict[str, Any]], int | None]
 
@@ -282,6 +295,7 @@ class Broker:
         self._reader_thread: threading.Thread | None = None
         self._closed = False
         self._server_info: dict[str, Any] = {}
+        _LIVE_BROKERS.add(self)
 
     @classmethod
     def connect(cls, socket_path: str | Path | None = None, **kwargs: Any) -> Broker:
@@ -289,15 +303,26 @@ class Broker:
         b._connect_and_hello()
         return b
 
-    def _check_fork(self) -> None:
-        cur = os.getpid()
-        if cur != self._pid:
-            # Never share parent's Unix socket fd after fork()
-            self._pid = cur
+    def _reset_after_fork(self) -> None:
+        """Reset inherited parent socket and locks safely inside a forked child."""
+        self._pid = os.getpid()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
             self._sock = None
-            self._active_leases.clear()
-            self._pending.clear()
-            self._reader_thread = None
+        self._send_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._leases_lock = threading.Lock()
+        self._active_leases = {}
+        self._pending = {}
+        self._reader_thread = None
+        self._closed = True
+
+    def _check_fork(self) -> None:
+        if os.getpid() != self._pid:
+            self._reset_after_fork()
 
     def _connect_and_hello(self) -> None:
         self._check_fork()
@@ -307,6 +332,8 @@ class Broker:
             except OSError:
                 pass
             self._sock = None
+        if self.socket_path.is_symlink():
+            raise BrokerUnavailable("unauthorized_peer", f"Refusing symlink socket path: {self.socket_path}")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(self.timeout)
         try:
@@ -314,6 +341,29 @@ class Broker:
         except OSError as exc:
             sock.close()
             raise BrokerUnavailable("broker_unavailable", f"Cannot connect to Sluice daemon at {self.socket_path}: {exc}") from exc
+        # Verify server socket peer UID matches our own UID when supported by OS
+        try:
+            peer = default_telemetry().peer_identity(sock)
+            if peer.uid != os.getuid():
+                sock.close()
+                raise BrokerUnavailable(
+                    "unauthorized_peer",
+                    f"Refusing Sluice daemon owned by uid {peer.uid} (expected {os.getuid()})",
+                )
+        except BrokerUnavailable:
+            raise
+        except Exception:
+            # Fallback check via socket path stat on platforms without peer cred support
+            try:
+                st = os.lstat(self.socket_path)
+                if st.st_uid != os.getuid():
+                    sock.close()
+                    raise BrokerUnavailable(
+                        "unauthorized_peer",
+                        f"Refusing Sluice socket owned by uid {st.st_uid} (expected {os.getuid()})",
+                    )
+            except OSError:
+                pass
         sock.settimeout(0.5)
         self._sock = sock
         self._closed = False
@@ -384,7 +434,11 @@ class Broker:
     def _attempt_reattach_loop(self) -> None:
         """Reconnect during daemon restart warming window and reattach live leases."""
         with self._leases_lock:
-            leases = list(self._active_leases.values())
+            # Reattach parent leases strictly before child leases so parent_lease_id resolves!
+            leases = sorted(
+                self._active_leases.values(),
+                key=lambda l: (0 if l._spec.parent_lease_id is None else 1),
+            )
         if not leases:
             return
         deadline = time.monotonic() + 8.0
@@ -471,7 +525,7 @@ class Broker:
             message = str(err.get("message") or "request failed")
             retry = err.get("retry_after_ms")
             detail = err.get("detail") if isinstance(err.get("detail"), dict) else {}
-            if code in ("insufficient_memory", "memory_pressure", "thermal_pressure", "telemetry_unavailable", "warming", "queue_timeout"):
+            if code in ("exceeds_budget", "insufficient_memory", "memory_pressure", "thermal_pressure", "telemetry_unavailable", "warming", "queue_timeout"):
                 raise AdmissionDenied(code, message, retry_after_ms=retry, detail=detail)
             raise SluiceError(code, message, retry_after_ms=retry, detail=detail)
         return reply
@@ -609,7 +663,11 @@ class Broker:
     def close(self) -> None:
         # Release all active leases BEFORE stopping the reader loop (avoids RPC timeout stalls!)
         with self._leases_lock:
-            leases = list(self._active_leases.values())
+            # Reattach parent leases strictly before child leases so parent_lease_id resolves!
+            leases = sorted(
+                self._active_leases.values(),
+                key=lambda l: (0 if l._spec.parent_lease_id is None else 1),
+            )
         for lease in leases:
             lease.release()
         self._closed = True

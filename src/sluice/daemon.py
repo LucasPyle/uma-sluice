@@ -20,6 +20,7 @@ import os
 from pathlib import Path
 import secrets
 import socket
+import stat
 import sys
 import threading
 import time
@@ -48,11 +49,15 @@ def default_socket_path() -> Path:
 
 
 def _ensure_private_dir(path: Path) -> None:
+    if path.is_symlink():
+        raise PermissionError(f"runtime directory {path} must not be a symlink")
     path.mkdir(parents=True, exist_ok=True)
-    os.chmod(path, 0o700)
-    st = os.stat(path)
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise PermissionError(f"runtime directory {path} must be a real directory")
     if st.st_uid != os.getuid():
         raise PermissionError(f"runtime directory {path} is owned by uid {st.st_uid}, expected {os.getuid()}")
+    os.chmod(path, 0o700)
 
 
 @dataclass
@@ -70,8 +75,11 @@ class _ClientConn:
     def send_json(self, payload: dict[str, Any]) -> bool:
         try:
             raw = encode_frame(payload)
-        except FrameError:
-            return False
+        except FrameError as exc:
+            req_id = payload.get("id")
+            if req_id is None:
+                return False
+            raw = encode_frame(error_reply(req_id, exc.code, exc.message))
         with self.send_lock:
             if self.closed:
                 return False

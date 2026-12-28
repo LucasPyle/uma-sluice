@@ -173,11 +173,19 @@ class Budgets:
     gpu_wired_limit_bytes: int
     guard_unified_bytes: int = 4 * GIB
     guard_gpu_bytes: int = 2 * GIB
+    recommended_gpu_working_set_bytes: int | None = None
     max_telemetry_age_ms: int = 2000
     warming_window_s: float = 10.0
     disconnect_grace_s: float = 1.5
     anti_thrash_hold_s: float = 5.0
     pressure_recovery_s: float = 5.0
+
+    @property
+    def effective_mps_denominator_bytes(self) -> int:
+        """Estimate of Metal MTLDevice.recommendedMaxWorkingSetSize for MPS fraction math."""
+        if self.recommended_gpu_working_set_bytes is not None and self.recommended_gpu_working_set_bytes > 0:
+            return self.recommended_gpu_working_set_bytes
+        return max(self.gpu_wired_limit_bytes, int(self.memsize_bytes * 0.75))
 
     def __post_init__(self) -> None:
         require_non_negative_int(self.memsize_bytes, name="memsize_bytes")
@@ -227,12 +235,14 @@ class Budgets:
         g_gpu = guard_gpu_bytes if guard_gpu_bytes is not None else min(2 * GIB, max(512 * 1024**2, mem // 64))
         g_uni = min(g_uni, max(0, unified - 1))
         g_gpu = min(g_gpu, max(0, gpu_limit - 1))
+        rec_ws = iogpu_wired_limit_bytes if iogpu_wired_limit_bytes > 0 else int(mem * 0.75)
         return cls(
             memsize_bytes=mem,
             unified_limit_bytes=unified,
             gpu_wired_limit_bytes=gpu_limit,
             guard_unified_bytes=g_uni,
             guard_gpu_bytes=g_gpu,
+            recommended_gpu_working_set_bytes=max(gpu_limit, rec_ws),
         )
 
     def to_dict(self) -> dict[str, Any]:

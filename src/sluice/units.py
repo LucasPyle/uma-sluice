@@ -41,12 +41,15 @@ _UNIT_MULTIPLIERS: dict[str, int] = {
 _SIZE_RE = re.compile(r"^\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([a-zA-Z]*)\s*$")
 
 
+MAX_INT64 = (1 << 63) - 1
+
+
 def require_non_negative_int(value: object, *, name: str = "bytes") -> int:
-    """Validate an exact non-negative integer (rejects bools and floats)."""
+    """Validate an exact non-negative signed 64-bit integer (rejects bools, floats, overflow)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValueError(f"{name} must be an integer, got {type(value).__name__}")
-    if value < 0:
-        raise ValueError(f"{name} must be >= 0, got {value}")
+    if value < 0 or value > MAX_INT64:
+        raise ValueError(f"{name} must be in [0, {MAX_INT64}], got {value}")
     return value
 
 

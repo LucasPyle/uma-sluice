@@ -1,4 +1,7 @@
 {"v":1,"id":1,"op":"hello","client":"conformance-client","runtime":"mlx","caps":["trim","unwire","yield"],"priority":"background"}
-{"v":1,"id":2,"op":"acquire","unified_bytes":1073741824,"gpu_bytes":1073741824,"priority":"background","preemptible":true,"wait_ms":0,"label":"step-1"}
-{"v":1,"id":3,"op":"status","include_leases":false}
-{"v":1,"id":4,"op":"release","lease_id":"$LEASE_ID"}
+{"v":1,"id":2,"op":"acquire","unified_bytes":1073741824,"gpu_bytes":1073741824,"priority":"background","preemptible":true,"wait_ms":0,"label":"resident-model"}
+{"v":1,"id":3,"op":"acquire","unified_bytes":268435456,"gpu_bytes":268435456,"priority":"interactive","parent_lease_id":"$LEASE_ID","wait_ms":0,"label":"req-1"}
+{"v":1,"id":4,"op":"acquire","unified_bytes":1099511627776,"gpu_bytes":1099511627776,"priority":"interactive","wait_ms":0,"label":"impossible-1tib"}
+{"v":1,"id":5,"op":"status","include_leases":true}
+{"v":1,"id":6,"op":"release","lease_id":"$LEASE_ID"}
+{"v":1,"id":7,"op":"release","lease_id":"$CHILD_LEASE_ID"}

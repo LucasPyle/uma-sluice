@@ -109,7 +109,7 @@ ALLOWED_OPENAI_COMPLETIONS_FIELDS: frozenset[str] = frozenset({
 
 ALLOWED_ANTHROPIC_MESSAGES_FIELDS: frozenset[str] = frozenset({
     "model", "messages", "system", "max_tokens", "temperature", "top_p", "top_k",
-    "stop_sequences", "stream", "tools", "tool_choice", "thinking",
+    "stop_sequences", "stream", "tools", "tool_choice", "thinking", "metadata",
 })
 
 ALLOWED_EMBEDDINGS_FIELDS: frozenset[str] = frozenset({

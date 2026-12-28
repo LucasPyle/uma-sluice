@@ -13,10 +13,13 @@ attention materialization, and stores calibrated profiles keyed by
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Callable, Sequence
 
 from .units import require_non_negative_int
@@ -228,13 +231,32 @@ class ProfileRegistry:
         return {k: CalibratedKVProfile.from_dict(v) for k, v in raw.items() if isinstance(v, dict)}
 
     def save(self, profile: CalibratedKVProfile) -> None:
-        all_p = self.load_all()
-        all_p[profile.profile_key] = profile
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps({k: v.to_dict() for k, v in sorted(all_p.items())}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            all_p = self.load_all()
+            all_p[profile.profile_key] = profile
+            payload = json.dumps({k: v.to_dict() for k, v in sorted(all_p.items())}, indent=2) + "\n"
+            tmp_fd, tmp_name = tempfile.mkstemp(dir=str(self.path.parent), prefix=".kv_profiles_", suffix=".tmp")
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_name, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     def get(self, profile_key: str) -> CalibratedKVProfile | None:
         return self.load_all().get(profile_key)

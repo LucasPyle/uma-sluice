@@ -49,6 +49,8 @@ def _parse_duration_s(spec: str) -> float:
         return max(0.0, float(s[:-1]))
     if s.endswith("m"):
         return max(0.0, float(s[:-1]) * 60.0)
+    if s.endswith("h"):
+        return max(0.0, float(s[:-1]) * 3600.0)
     return max(0.0, float(s))
 
 
@@ -290,6 +292,22 @@ def _cmd_gate(args: argparse.Namespace) -> int:
     host, _, port_s = args.listen.rpartition(":")
     listen_host = (host or "127.0.0.1").strip("[]")
     listen_port = int(port_s) if port_s else 8081
+    principal_tokens: dict[str, str] = {}
+    for entry in (args.principal_token or []):
+        pname, sep, tok = entry.partition("=")
+        if not sep or not pname.strip() or not tok.strip():
+            print(f"invalid --principal-token {entry!r}; expected PRINCIPAL=TOKEN", file=sys.stderr)
+            return 2
+        principal_tokens[tok.strip()] = pname.strip()
+
+    cal_profile = None
+    if args.calibrated_profile:
+        reg = ProfileRegistry(args.registry)
+        cal_profile = reg.get(args.calibrated_profile)
+        if cal_profile is None:
+            print(f"calibrated profile not found in {reg.path}: {args.calibrated_profile}", file=sys.stderr)
+            return 2
+
     cfg = GateConfig(
         upstream_url=args.upstream,
         listen_host=listen_host,
@@ -301,9 +319,11 @@ def _cmd_gate(args: argparse.Namespace) -> int:
         wait_s=_parse_duration_s(args.wait),
         model_config_path=args.model_config,
         kv_dtype=args.kv_dtype,
+        calibrated_profile=cal_profile,
         privacy_mode=PrivacyMode(args.privacy),
         backend_kind=args.backend,
         template_verified=args.template_verified,
+        principal_tokens=principal_tokens,
         allow_non_loopback=args.allow_non_loopback,
     )
     server = SluiceGateServer(cfg)
@@ -416,7 +436,10 @@ def build_parser() -> argparse.ArgumentParser:
     pg.add_argument("--wait", default="10s", help="Max queue wait before returning 503 Retry-After")
     pg.add_argument("--model-config", default=None, help="Optional config.json for token-aware KV pricing")
     pg.add_argument("--kv-dtype", default="bf16", help="KV dtype for config.json pricing")
+    pg.add_argument("--calibrated-profile", default=None, help="Profile key from sluice calibrate registry")
+    pg.add_argument("--registry", default=None, help="Optional custom calibrated profile registry JSON path")
     pg.add_argument("--privacy", default="shared", choices=("shared", "principal", "stateless"))
+    pg.add_argument("--principal-token", action="append", default=[], help="Authenticated principal mapping PRINCIPAL=TOKEN (repeatable)")
     pg.add_argument("--backend", default="mlx_lm", choices=("vllm", "omlx", "llamacpp", "mlx_lm", "ollama"))
     pg.add_argument("--template-verified", action="store_true", help="Assert chat template passed verify_template_nonce_position()")
     pg.set_defaults(func=_cmd_gate)

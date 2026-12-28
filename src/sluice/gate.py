@@ -23,6 +23,7 @@ import math
 from pathlib import Path
 import posixpath
 import secrets
+import socket
 import threading
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -34,11 +35,21 @@ from .privacy import PrivacyMode, prepare_isolated_request
 from .types import AdmissionDenied, BrokerUnavailable, Priority, SluiceError
 from .units import GIB, MIB
 
-GATED_PATHS = frozenset({
+ISOLATED_GATED_PATHS = frozenset({
     "/v1/chat/completions",
     "/v1/completions",
     "/v1/messages",
     "/v1/embeddings",
+})
+
+GATED_PATHS = ISOLATED_GATED_PATHS | frozenset({
+    "/api/chat",
+    "/api/generate",
+    "/api/embed",
+    "/api/embeddings",
+    "/completion",
+    "/infill",
+    "/v1/rerank",
 })
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -73,6 +84,7 @@ class GateConfig:
     # Operator-configured bearer token -> principal name map (or derive via HMAC of Bearer token)
     principal_tokens: dict[str, str] = field(default_factory=dict)
     allow_non_loopback: bool = False
+    max_concurrent_requests: int = 128
 
 
 def _normalize_path(raw_target: str) -> str | None:
@@ -117,7 +129,7 @@ def _estimate_request_bytes(cfg: GateConfig, path: str, payload: dict[str, Any])
     base_uni = cfg.request_memory_bytes
     base_gpu = cfg.request_gpu_bytes if cfg.request_gpu_bytes is not None else base_uni
 
-    if path == "/v1/embeddings":
+    if path in ("/v1/embeddings", "/api/embed", "/api/embeddings", "/v1/rerank"):
         return base_uni, base_gpu
 
     raw_len = len(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
@@ -169,6 +181,8 @@ class SluiceGateServer:
             raise ValueError(
                 f"refusing to bind gate to non-loopback address {config.listen_host!r} without allow_non_loopback=True"
             )
+        if config.request_gpu_bytes is not None and config.request_gpu_bytes > config.request_memory_bytes:
+            raise ValueError("request_gpu_bytes cannot exceed request_memory_bytes")
         # Validate model_config_path eagerly at startup instead of silently falling back later
         if config.model_config_path is not None:
             estimate_kv_from_file(config.model_config_path, tokens=1024, kv_dtype=config.kv_dtype)
@@ -178,6 +192,7 @@ class SluiceGateServer:
         self._upstream_host = parsed.hostname
         self._upstream_port = parsed.port or (443 if parsed.scheme == "https" else 80)
         self._server_key = config.server_key or secrets.token_bytes(32)
+        self._req_sem = threading.BoundedSemaphore(max(1, int(config.max_concurrent_requests)))
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._stats_lock = threading.Lock()
@@ -334,6 +349,21 @@ class SluiceGateServer:
 
             def do_POST(self) -> None:
                 gate._inc("requests")
+                if not gate._req_sem.acquire(blocking=False):
+                    gate._inc("denied_503")
+                    self._send_json(
+                        503,
+                        _format_error_body(self.path, "gate_concurrency_limit", "Gate max concurrent requests reached"),
+                        {"Retry-After": "1", "retry-after-ms": "1000"},
+                        close=True,
+                    )
+                    return
+                try:
+                    self._handle_post()
+                finally:
+                    gate._req_sem.release()
+
+            def _handle_post(self) -> None:
                 if not self._check_host():
                     return
                 norm = _normalize_path(self.path)
@@ -357,11 +387,12 @@ class SluiceGateServer:
                     return
                 raw_body = self.rfile.read(body_len) if body_len > 0 else b""
 
+                if gate.config.privacy_mode != PrivacyMode.SHARED and norm not in ISOLATED_GATED_PATHS:
+                    gate._inc("rejected_403")
+                    self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", f"Path {norm!r} is blocked in {gate.config.privacy_mode.value} privacy mode"), close=True)
+                    return
+
                 if norm not in GATED_PATHS:
-                    if gate.config.privacy_mode != PrivacyMode.SHARED:
-                        gate._inc("rejected_403")
-                        self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", f"Path {norm!r} is blocked in {gate.config.privacy_mode.value} privacy mode"), close=True)
-                        return
                     self._proxy_pass_through("POST", self.path, raw_body)
                     return
 
@@ -440,6 +471,22 @@ class SluiceGateServer:
                                 label=f"gate:{model_label}",
                             )
                         except AdmissionDenied as exc:
+                            if exc.code == "exceeds_budget":
+                                gate._inc("errors")
+                                self._send_json(
+                                    413,
+                                    _format_error_body(norm, "exceeds_budget", exc.message),
+                                    close=True,
+                                )
+                                return
+                            if exc.code == "invalid_request":
+                                gate._inc("errors")
+                                self._send_json(
+                                    400,
+                                    _format_error_body(norm, "invalid_request", exc.message),
+                                    close=True,
+                                )
+                                return
                             gate._inc("denied_503")
                             retry_ms = int(exc.retry_after_ms or 2000)
                             retry_s = max(1, int(math.ceil(retry_ms / 1000.0)))
@@ -470,7 +517,14 @@ class SluiceGateServer:
         return self.config.listen_port
 
     def start(self) -> None:
-        self._httpd = ThreadingHTTPServer((self.config.listen_host, self.config.listen_port), self._make_handler_cls())
+        if ":" in self.config.listen_host:
+            class _IPv6Server(ThreadingHTTPServer):
+                address_family = socket.AF_INET6
+
+            srv_cls: type[ThreadingHTTPServer] = _IPv6Server
+        else:
+            srv_cls = ThreadingHTTPServer
+        self._httpd = srv_cls((self.config.listen_host, self.config.listen_port), self._make_handler_cls())
         self._httpd.daemon_threads = True
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="sluice-gate", daemon=True)
         self._thread.start()
