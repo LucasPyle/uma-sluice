@@ -170,8 +170,13 @@ class DarwinTelemetry:
         self._tb_numer, self._tb_denom = self._query_timebase()
         self._memsize = self._sysctl_u64("hw.memsize") or 0
         self._boot_uuid = self._sysctl_str("kern.bootsessionuuid") or ""
+        self._chip_brand = self._sysctl_str("machdep.cpu.brand_string") or ""
         self._proc_translated = (self._sysctl_i32("sysctl.proc_translated") == 1)
         self._thermal_token: int | None = self._register_thermal_notify()
+
+    @property
+    def chip_brand(self) -> str:
+        return self._chip_brand
 
     def __del__(self) -> None:
         tok = getattr(self, "_thermal_token", None)

@@ -4,6 +4,13 @@ All notable changes to `uma-sluice` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] — 2026-12-27
+
+### Added
+- `sluice doctor` now reports the exact Apple Silicon chip brand (`machdep.cpu.brand_string`) and auto-derived default `sluice serve` unified/GPU ceilings in both text and `--json` output.
+- `sluice kv --preset <name>` and `sluice kv --list-presets` with built-in reference architecture presets (`llama-3.1-8b`, `llama-3.3-70b`, `qwen2.5-32b`, `qwen2.5-72b`, `gemma-3-27b`, `deepseek-r1-671b`) for zero-download KV-cache estimation.
+- Zero-install `uvx` trial commands in `README.md`.
+
 ## [0.2.0] — 2026-12-27
 
 Initial public release.

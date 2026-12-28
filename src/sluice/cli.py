@@ -26,7 +26,7 @@ from .calibrate import ProfileRegistry, config_fingerprint, fit_kv_samples
 from .client import Broker
 from .daemon import SluiceDaemon, __version__, default_socket_path
 from .gate import GateConfig, SluiceGateServer
-from .kv import estimate_kv_from_file
+from .kv import MODEL_PRESETS, estimate_kv_from_file, estimate_kv_from_preset
 from .privacy import PrivacyMode
 from .telemetry import default_telemetry
 from .types import BrokerUnavailable, Priority, SluiceError
@@ -211,11 +211,20 @@ def _cmd_watch(args: argparse.Namespace) -> int:
 
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
+    from .types import Budgets
+
     tel = default_telemetry()
     snap = tel.sample()
     sock = Path(args.socket) if args.socket else default_socket_path()
+    chip = getattr(tel, "chip_brand", "") or platform.processor() or platform.machine()
+    default_budgets = (
+        Budgets.for_machine(snap.memsize_bytes, iogpu_wired_limit_bytes=snap.iogpu_wired_limit_bytes).to_dict()
+        if snap.memsize_bytes > 0
+        else None
+    )
     report: dict[str, Any] = {
         "version": __version__,
+        "chip": chip,
         "platform": platform.platform(),
         "machine": platform.machine(),
         "python": platform.python_version(),
@@ -223,6 +232,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "socket_path_bytes": len(str(sock).encode("utf-8")),
         "socket_path_ok": len(str(sock).encode("utf-8")) <= 103,
         "socket_exists": sock.exists(),
+        "default_budgets": default_budgets,
         "telemetry": snap.to_dict(),
         "top_processes": tel.list_top_processes(limit=8),
     }
@@ -238,11 +248,18 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         return 0
 
     print(f"uma-sluice doctor ({__version__})")
-    print(f"  Machine      : {report['machine']} · {report['platform']}")
+    print(f"  Chip         : {chip} ({report['machine']} · {report['platform']})")
     print(f"  RAM          : {format_bytes(snap.memsize_bytes)} (used {format_bytes(snap.used_unified_bytes)}, wired {format_bytes(snap.wired_bytes)})")
     print(f"  Pressure     : {snap.pressure.label.upper()} (thermal={snap.thermal.label.upper()}, level_pct={snap.memorystatus_level_pct}, swap={format_bytes(snap.swap_used_bytes)})")
     wired_note = format_bytes(snap.iogpu_wired_limit_bytes) if snap.iogpu_wired_limit_bytes > 0 else "system default (~75%)"
     print(f"  IOGPU wired  : {wired_note}")
+    if default_budgets is not None:
+        print(
+            f"  Default caps : unified {format_bytes(default_budgets['unified_limit_bytes'])} "
+            f"(guard {format_bytes(default_budgets['guard_unified_bytes'])}), "
+            f"gpu wired {format_bytes(default_budgets['gpu_wired_limit_bytes'])} "
+            f"(guard {format_bytes(default_budgets['guard_gpu_bytes'])})"
+        )
     print(f"  Socket path  : {sock} ({report['socket_path_bytes']}/103 bytes, ok={report['socket_path_ok']})")
     print(f"  Daemon live  : {report['daemon_reachable']}")
     if report["top_processes"]:
@@ -253,13 +270,39 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_kv(args: argparse.Namespace) -> int:
-    est = estimate_kv_from_file(
-        args.config,
-        tokens=args.tokens,
-        sequences=args.sequences,
-        kv_dtype=args.dtype,
-        mla_mode=args.mla_mode,
-    )
+    if args.list_presets:
+        if args.json:
+            print(json.dumps(sorted(MODEL_PRESETS.keys()), indent=2))
+        else:
+            print("Available built-in KV presets (`sluice kv --preset <name>`):")
+            for name in sorted(MODEL_PRESETS):
+                cfg = MODEL_PRESETS[name]
+                print(f"  - {name:<18} ({cfg.get('model_type', 'transformer')}, {cfg.get('num_hidden_layers')} layers)")
+        return 0
+
+    if args.preset:
+        try:
+            est = estimate_kv_from_preset(
+                args.preset,
+                tokens=args.tokens,
+                sequences=args.sequences,
+                kv_dtype=args.dtype,
+                mla_mode=args.mla_mode,
+            )
+        except ValueError as exc:
+            print(f"sluice kv: {exc}", file=sys.stderr)
+            return 2
+    elif args.config:
+        est = estimate_kv_from_file(
+            args.config,
+            tokens=args.tokens,
+            sequences=args.sequences,
+            kv_dtype=args.dtype,
+            mla_mode=args.mla_mode,
+        )
+    else:
+        print("sluice kv: provide a config.json path or --preset <name> (use --list-presets to see options)", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(est.to_dict(), indent=2))
     else:
@@ -417,8 +460,10 @@ def build_parser() -> argparse.ArgumentParser:
     pr.add_argument("lease_id", help="Lease ID (e.g. L_...)")
     pr.set_defaults(func=_cmd_force_release)
 
-    pk = sub.add_parser("kv", help="Estimate KV-cache bytes from a model config.json")
-    pk.add_argument("config", help="Path to Hugging Face config.json")
+    pk = sub.add_parser("kv", help="Estimate KV-cache bytes from a model config.json or built-in preset")
+    pk.add_argument("config", nargs="?", default=None, help="Path to Hugging Face config.json")
+    pk.add_argument("--preset", default=None, help="Built-in model preset (e.g. qwen2.5-32b, llama-3.3-70b, gemma-3-27b)")
+    pk.add_argument("--list-presets", action="store_true", help="List available built-in model presets")
     pk.add_argument("--tokens", type=int, default=32768, help="Prompt + max_tokens length")
     pk.add_argument("--sequences", type=int, default=1, help="Concurrent sequences")
     pk.add_argument("--dtype", default="bf16", help="bf16|fp16|fp8|q8|q4")

@@ -5,7 +5,7 @@ from .client import AsyncBroker, AsyncLease, Broker, Lease
 from .daemon import SluiceDaemon, __version__, default_socket_path
 from .engine import AdmissionOutcome, SluiceEngine
 from .gate import GateConfig, SluiceGateServer
-from .kv import KVEstimate, estimate_kv_from_config, estimate_kv_from_file
+from .kv import KVEstimate, MODEL_PRESETS, estimate_kv_from_config, estimate_kv_from_file, estimate_kv_from_preset
 from .privacy import (
     BACKEND_CAPABILITIES,
     IsolationReceipt,
@@ -61,6 +61,7 @@ __all__ = [
     "LeaseRecord",
     "MB",
     "MIB",
+    "MODEL_PRESETS",
     "MiB",
     "PressureLevel",
     "Priority",
@@ -85,6 +86,7 @@ __all__ = [
     "derive_principal_salt",
     "estimate_kv_from_config",
     "estimate_kv_from_file",
+    "estimate_kv_from_preset",
     "fit_kv_samples",
     "format_bytes",
     "gb_to_bytes",

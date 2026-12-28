@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "uma-sluice"
-version = "0.2.0"
+version = "0.2.1"
 description = "Cross-process Apple Silicon unified memory broker, cooperative reclaim coordinator, and per-lease GPU wired-budget splitter."
 readme = "README.md"
 license = "MIT"

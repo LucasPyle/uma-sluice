@@ -103,6 +103,19 @@ class TestKVEstimator(unittest.TestCase):
             est = estimate_kv_from_file(p, tokens=4096)
             self.assertGreater(est.total_bytes, 0)
 
+    def test_builtin_presets_and_cli(self) -> None:
+        from sluice.cli import main as cli_main
+        from sluice.kv import MODEL_PRESETS, estimate_kv_from_preset
+
+        for name in MODEL_PRESETS:
+            est = estimate_kv_from_preset(name, tokens=16_384, kv_dtype="q8")
+            self.assertGreater(est.total_bytes, 0)
+            self.assertIn(name, est.provenance)
+
+        self.assertEqual(cli_main(["kv", "--list-presets"]), 0)
+        self.assertEqual(cli_main(["kv", "--preset", "qwen2.5-32b", "--tokens", "32768", "--dtype", "q8"]), 0)
+        self.assertEqual(cli_main(["kv", "--preset", "does-not-exist"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

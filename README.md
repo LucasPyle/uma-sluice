@@ -82,16 +82,17 @@ flowchart LR
 
 ```text
 $ sluice doctor
-uma-sluice doctor (0.2.0)
-  Machine      : arm64 · macOS-15.4-arm64
+uma-sluice doctor (0.2.1)
+  Chip         : Apple M5 Max (arm64 · macOS-27.3.1-arm64)
   RAM          : 128.00 GiB (used 48.20 GiB, wired 5.44 GiB)
   Pressure     : NORMAL (thermal=NOMINAL, level_pct=91, swap=16.4 MiB)
   IOGPU wired  : system default (~75%)
+  Default caps : unified 112.00 GiB (guard 4.00 GiB), gpu wired 92.16 GiB (guard 2.00 GiB)
   Socket path  : ~/Library/Application Support/uma-sluice/broker.sock (ok=True)
   Daemon live  : True
 
 $ sluice watch
-uma-sluice 0.2.0  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
+uma-sluice 0.2.1  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
   UNIFIED  [████████████░░░░░░░░░░░░]  54.2 GiB / 112.0 GiB  (avail 53.8 GiB, guard 4.0 GiB)
   GPU WIRE [██████████░░░░░░░░░░░░░░]  36.0 GiB /  92.2 GiB  (avail 54.2 GiB, guard 2.0 GiB)
   ACTIVE LEASES (2) · QUEUED (0) · GRANTS 42 · RECLAIMS 6
@@ -103,7 +104,14 @@ uma-sluice 0.2.0  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
 
 ## Quick Start
 
-> Install directly from GitHub or a local checkout (zero third-party dependencies):
+Try `sluice doctor` or KV-cache estimation in one command with `uvx` (zero install, zero dependencies):
+
+```bash
+uvx --from git+https://github.com/LucasPyle/uma-sluice.git sluice doctor
+uvx --from git+https://github.com/LucasPyle/uma-sluice.git sluice kv --preset qwen2.5-32b --tokens 32768 --dtype q8
+```
+
+Or install locally:
 
 ```bash
 pip install "git+https://github.com/LucasPyle/uma-sluice.git"
@@ -176,6 +184,11 @@ Async pipelines (`FastAPI`, `asyncio`) can use `AsyncBroker` and `AsyncLease`.
 ### 4. Price or empirically calibrate KV-cache memory
 
 ```bash
+# Instant estimate from built-in presets (no download required):
+sluice kv --preset qwen2.5-32b --tokens 32768 --dtype q8
+sluice kv --list-presets
+
+# Or from any local Hugging Face config.json + empirical calibration:
 sluice kv path/to/config.json --tokens 32768 --dtype q8
 sluice calibrate --config path/to/config.json --runtime mlx \
   --samples 1024:384MiB,8192:1.25GiB,32768:4.25GiB --save

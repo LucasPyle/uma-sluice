@@ -227,6 +227,79 @@ def estimate_kv_from_config(
     )
 
 
+# Reference Hugging Face architecture presets for quick CLI estimation (`sluice kv --preset <name>`).
+MODEL_PRESETS: dict[str, dict[str, Any]] = {
+    "llama-3.1-8b": {
+        "model_type": "llama",
+        "num_hidden_layers": 32,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+    },
+    "llama-3.3-70b": {
+        "model_type": "llama",
+        "num_hidden_layers": 80,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+    },
+    "qwen2.5-32b": {
+        "model_type": "qwen2",
+        "num_hidden_layers": 64,
+        "num_attention_heads": 40,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "use_sliding_window": False,
+    },
+    "qwen2.5-72b": {
+        "model_type": "qwen2",
+        "num_hidden_layers": 80,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "use_sliding_window": False,
+    },
+    "gemma-3-27b": {
+        "model_type": "gemma3_text",
+        "num_hidden_layers": 62,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 16,
+        "head_dim": 128,
+        "sliding_window": 1024,
+        "sliding_window_pattern": 6,
+    },
+    "deepseek-r1-671b": {
+        "model_type": "deepseek_v3",
+        "num_hidden_layers": 61,
+        "num_attention_heads": 128,
+        "kv_lora_rank": 512,
+        "qk_rope_head_dim": 64,
+        "qk_nope_head_dim": 128,
+        "v_head_dim": 128,
+    },
+}
+
+
+def estimate_kv_from_preset(preset_name: str, **kwargs: Any) -> KVEstimate:
+    """Estimate KV cache bytes from a built-in reference model preset."""
+    key = preset_name.strip().lower()
+    cfg = MODEL_PRESETS.get(key)
+    if cfg is None:
+        avail = ", ".join(sorted(MODEL_PRESETS))
+        raise ValueError(f"unknown preset {preset_name!r}; available presets: {avail}")
+    est = estimate_kv_from_config(cfg, **kwargs)
+    return KVEstimate(
+        total_bytes=est.total_bytes,
+        bytes_per_token_steady=est.bytes_per_token_steady,
+        attention_bytes=est.attention_bytes,
+        mla_bytes=est.mla_bytes,
+        recurrent_bytes=est.recurrent_bytes,
+        overhead_bytes=est.overhead_bytes,
+        provenance=f"PRESET:{key} ({est.provenance})",
+        notes=est.notes,
+    )
+
+
 def estimate_kv_from_file(config_path: str | Path, **kwargs: Any) -> KVEstimate:
     """Load a Hugging Face `config.json` from disk and estimate KV cache bytes."""
     path = Path(config_path)
