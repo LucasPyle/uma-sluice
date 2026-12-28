@@ -72,7 +72,7 @@ flowchart LR
 - **Kernel-as-Witness accounting:** Samples per-process footprints strictly *before* `host_statistics64()` keyed by kernel process generation `(uid, pid, pidversion, ri_proc_start_abstime)` and tracks GPU wired reservations independently of CPU RAM growth (`effective_gpu = max(wired_bytes, W_0 + R_gpu)`).
 - **Cooperative reclaim ladder:** When an interactive request arrives, Sluice escalates lower-priority workloads through `trim` → `unwire` → `shed` → `yield` → opt-in `--killable` `evict`, crediting only kernel-measured deltas.
 - **Process-wide GPU ceiling splitting:** Sums active leases per process and computes concrete ceilings for MLX (`mx.set_wired_limit`, `mx.set_memory_limit`) and PyTorch MPS (`torch.mps.set_per_process_memory_fraction` against Metal's `recommendedMaxWorkingSetSize`).
-- **True unbuffered SSE reverse-proxy gate (`sluice gate`):** Fronts `mlx_lm.server`, `oMLX`, `Ollama`, or `llama-server`, holds leases across token streams (`read1`), returns RFC 9110 `HTTP 503 Retry-After` (`retry-after-ms`) under contention, and returns `HTTP 413` immediately on impossible requests.
+- **True unbuffered SSE reverse-proxy gate (`sluice gate`):** Fronts `mlx_lm.server`, `oMLX`, `Ollama`, or `llama-server`, holds leases across token streams (`read1`), actively propagates downstream client disconnects (`kqueue`/`poll`) to cancel stalled upstream streams and release leases immediately, returns RFC 9110 `HTTP 503 Retry-After` (`retry-after-ms`) under contention, and returns `HTTP 413` immediately on impossible requests.
 - **Config-derived KV pricing + empirical calibrator (`sluice kv`, `sluice calibrate`):** Prices GQA, SWA (including Gemma 3 patterns), DeepSeek MLA, and hybrid SSM caches from `config.json`, or fits empirical `a + b*T` curves with $O(T^2)$ attention-materialization detection.
 - **PrefixWall v2 (`sluice.privacy`, experimental):** Strict endpoint allowlists, authenticated per-principal HMAC salts (`--principal-token` / `Authorization: Bearer`), backend capability matrix, and tokenizer `verify_template_nonce_position()`.
 
@@ -148,7 +148,7 @@ sluice gate \
   --model-config path/to/config.json
 ```
 
-In `shared` mode, `sluice gate` admits OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Anthropic (`/v1/messages`), native Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`), and llama-server (`/completion`, `/infill`, `/v1/rerank`). In experimental `principal` / `stateless` modes, pass `--principal-token alice=secret` and authenticate with `Authorization: Bearer` (client `X-Sluice-Principal` headers are stripped).
+In `shared` mode, `sluice gate` admits OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Anthropic (`/v1/messages`), native Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`), and llama-server (`/completion`, `/infill`, `/v1/rerank`), propagating downstream aborts cleanly to cancel stalled upstream generations and release broker leases immediately (pass `--request-deadline <sec>` for an absolute end-to-end deadline, or `--no-cancel-on-client-eof` if serving TCP half-close clients). In experimental `principal` / `stateless` modes, pass `--principal-token alice=secret` and authenticate with `Authorization: Bearer` (client `X-Sluice-Principal` headers are stripped).
 
 ### 2. Wrap a direct CLI workload (`mlx_lm.generate`, `llama-cli`, `mflux`, Python scripts)
 
