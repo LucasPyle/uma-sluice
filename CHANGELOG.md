@@ -1,0 +1,30 @@
+# Changelog
+
+All notable changes to `uma-sluice` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] — 2026-12-27
+
+Initial public release.
+
+### Core Broker & Telemetry
+- Cross-process dual-budget admission (`unified` + `gpu_wired`) over a per-user `0600` Unix stream socket (`AF_UNIX`) with versioned NDJSON v1 framing (`64 KiB` hard cap, signed 64-bit integer bounds, golden conformance fixtures).
+- Zero-fork macOS `ctypes` telemetry (`host_statistics64`, `proc_pid_rusage(RUSAGE_INFO_V4)`, `sysctlbyname`, `LOCAL_PEERTOKEN`, and `OSThermalNotification` pressure via `notify(3)`), failing closed on unavailable telemetry or Rosetta translation (`sysctl.proc_translated == 1`).
+- Coordinated pre-host footprint sampling (`process_footprint` strictly before `host_statistics64`) keyed by full kernel process generation `(uid, pid, pidversion, start_abstime)` to prevent inter-sample double-spend.
+- Independent GPU wired reservation accounting (`effective_gpu = max(wired_bytes, W_0 + R_gpu)`) so CPU RAM growth never unlocks GPU wired capacity.
+- Monotonic persisted `broker.epoch`, automatic post-restart warming window, parent-before-child reattachment ordering, and `sluice release <lease_id>` operator escape hatch.
+- Non-blocking queued `acquire` with FIFO priority ordering, deficit-bounded cooperative reclaim escalation (`trim` → `unwire` → `shed` → `yield` → opt-in `--killable` `evict`), and 1-level parent-child hierarchical leases.
+- `exceeds_budget` permanent rejection (no retry loop) for requests exceeding total configured ceilings.
+- Process-wide summed allocator ceilings for MLX (`mx.set_wired_limit`, `mx.set_memory_limit`) and PyTorch MPS (`torch.mps.set_per_process_memory_fraction` derived from Metal's `recommendedMaxWorkingSetSize`).
+
+### Subprocess Supervisor, Reverse-Proxy Gate & Adapters
+- Pre-exec pipe-gated `sluice lease -- <cmd>` binding leases directly to the child's kernel PID before `exec` and forwarding `SIGTERM`/`SIGINT`/`SIGHUP`.
+- `sluice gate` reverse-proxy admission gate for OpenAI, Anthropic, native Ollama (`/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings`), and llama-server (`/completion`, `/infill`, `/v1/rerank`) with true unbuffered SSE streaming (`read1`), RFC 9110 `HTTP 503 Retry-After` (`retry-after-ms`), `HTTP 413` on impossible budgets, bounded concurrency, IPv6 `[::1]` support, DNS-rebinding `Host` validation, and `Transfer-Encoding` request rejection (`HTTP 501`).
+- Cooperative `shed` adapters for Ollama (`keep_alive: 0` with verified unload reporting) and `llama-server` idle slots.
+- Fork-safe `Broker` and cancellation-safe `AsyncBroker` Python SDKs with peer UID verification.
+
+### KV Pricing, Calibration & Experimental PrefixWall v2
+- `sluice kv` config-derived KV-cache estimator covering GQA, sliding-window attention (including `use_sliding_window: false` and Gemma 3 `sliding_window_pattern`), DeepSeek MLA (defaulting conservatively to decompressed), and hybrid SSM/recurrent architectures.
+- `sluice calibrate` empirical linear (`a + b*T`) and quadratic (`c*T^2`) attention-materialization detector with atomic `flock`-protected profile registry persistence and `sluice gate --calibrated-profile` loading.
+- Experimental PrefixWall v2 (`sluice.privacy`) with strict endpoint allowlists, authenticated per-principal HMAC salts (`--principal-token` / `Authorization: Bearer`), backend capability matrix, and tokenizer `verify_template_nonce_position()`.

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Threat Model & Guarantees
+    url: https://github.com/LucasPyle/uma-sluice/blob/main/THREAT_MODEL.md
+    about: Check documented guarantees and non-guarantees before filing security or isolation questions.
+  - name: Wire Protocol Specification
+    url: https://github.com/LucasPyle/uma-sluice/blob/main/PROTOCOL.md
+    about: NDJSON v1 wire protocol reference for Swift, Rust, and shell clients.
