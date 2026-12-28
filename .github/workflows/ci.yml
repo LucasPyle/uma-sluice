@@ -8,9 +8,13 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test-macos:
-    runs-on: macos-latest
+  test-linux-core:
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -24,13 +28,13 @@ jobs:
           pip install .
           sluice --help
           sluice kv --help
-      - name: Run unit, property, protocol, daemon & red-team regression tests
+      - name: Run platform-independent unit, property, protocol, gate & regression tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
       - name: Run normalized 3-process simulation benchmark
         run: python benchmarks/three_processes.py --mode sim
 
-  test-linux-core:
-    runs-on: ubuntu-latest
+  test-macos:
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -40,5 +44,8 @@ jobs:
         run: |
           pip install .
           sluice --help
-      - name: Run platform-independent tests
+          sluice doctor --json
+      - name: Run full macOS Darwin ctypes, daemon, gate & regression suite
         run: python -m unittest discover -s tests -p "test_*.py" -v
+      - name: Run normalized 3-process simulation benchmark
+        run: python benchmarks/three_processes.py --mode sim
