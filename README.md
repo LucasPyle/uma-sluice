@@ -82,7 +82,7 @@ flowchart LR
 
 ```text
 $ sluice doctor
-uma-sluice doctor (0.2.2)
+uma-sluice doctor (0.2.3)
   Chip         : Apple M5 Max (arm64 · macOS-27.3.1-arm64)
   RAM          : 128.00 GiB (used 48.20 GiB, wired 5.44 GiB)
   Pressure     : NORMAL (thermal=NOMINAL, level_pct=91, swap=16.4 MiB)
@@ -92,7 +92,7 @@ uma-sluice doctor (0.2.2)
   Daemon live  : True
 
 $ sluice watch
-uma-sluice 0.2.2  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
+uma-sluice 0.2.3  epoch=1  state=READY  pressure=NORMAL  thermal=NOMINAL
   UNIFIED  [████████████░░░░░░░░░░░░]  54.2 GiB / 112.0 GiB  (avail 53.8 GiB, guard 4.0 GiB)
   GPU WIRE [██████████░░░░░░░░░░░░░░]  36.0 GiB /  92.2 GiB  (avail 54.2 GiB, guard 2.0 GiB)
   ACTIVE LEASES (2) · QUEUED (0) · GRANTS 42 · RECLAIMS 6
@@ -200,9 +200,37 @@ Load a saved profile directly into `sluice gate` with `--calibrated-profile <pro
 
 ## Benchmark: Three Processes, One Mac
 
-Three independent workloads running the **exact same total work** (`6` interactive bursts + `12` batch steps + `20` background steps) against one controlled budget (`28 GiB` cap vs. `36 GiB` combined peak: `18 GiB` interactive LLM + `12 GiB` batch image gen + `6 GiB` background embeddings).
+### Live Multi-Process Apple M5 Max Contention (`1` Live `oMLX` Server + `2` MLX Metal Stress Workers)
+
+Three real OS processes sharing one Apple M5 Max (`128 GiB` unified RAM) against a controlled `7.5 GiB` unified/wired headroom ceiling above each arm's quiet baseline (`0.5 GiB` guard), sampled at `20 Hz` via `host_statistics64()` (`0` failed samples across `1,738` total telemetry polls; max sample gap `57.3 ms`):
+1. **Interactive Foreground LLM (real inference):** Live `oMLX` serving `Qwen3.6-35B-A3B-4bit-DWQ` (`12` streaming chat completions per arm, `96` tokens each) fronted by `sluice gate` (`2.5 GiB` reservation).
+2. **Batch MLX Metal Stress Worker:** Separate OS process running `6` multi-step Metal allocation-and-compute iterations (`5.0 GiB` lease, `85%` realized allocation, `Priority.BATCH`, preemptible).
+3. **Background MLX Metal Stress Worker:** Separate OS process running `8` multi-step Metal allocation-and-compute iterations (`3.5 GiB` lease, `85%` realized allocation, `Priority.BACKGROUND`, preemptible).
+
+*(Note: the two background processes are real MLX Metal allocation-and-compute stress workers rather than separate inference engines; "0 observed over-cap" means zero `20 Hz` telemetry samples exceeded the `7.5 GiB` ceiling.)*
+
+<p align="center">
+  <img src="docs/assets/real-workloads-benchmark.png" alt="uma-sluice live multi-process contention benchmark on Apple M5 Max" width="100%">
+</p>
+
+| Arm *(n=12 req/arm)* | Peak Wired Delta *(7.5 GiB Cap)* | Observed Over-Cap Samples | Live TTFT p50 | Live TTFT p95 | Full-Response p95 | Reclaims / Yields | Total Wall Time |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `direct_uncontended` *(isolated baseline)* | 0.15 GiB | 0 *(0.0 s)* | 80.3 ms | 86.9 ms | 1,259.0 ms | — | 15.70 s |
+| `gate_uncontended` *(isolated proxy)* | 0.18 GiB | 0 *(0.0 s)* | 79.0 ms | 83.7 ms | 1,275.2 ms | — | 15.93 s |
+| `uncoordinated` *(contended)* | 8.35 GiB *(over cap)* | **72** *(**3.80 s**)* | 77.5 ms | 82.2 ms | 1,256.3 ms | 0 / 0 | 17.86 s |
+| `global_mutex` *(serial lock)* | 7.32 GiB | 0 *(0.0 s)* | 1,029.3 ms | 1,060.0 ms | 2,116.8 ms | 0 / 0 | 23.80 s |
+| **`uma-sluice` (`v0.2.3`)** | **4.52 GiB** *(**-46%**)* | **0** *(**0.0 s**)* | **85.1 ms** | **93.0 ms** | **1,317.6 ms** | **26 / 4** | **18.34 s** *(**-22.9%**)* |
+
+- **Negligible proxy overhead:** `gate_uncontended` vs. `direct_uncontended` measured `-1.3 ms` TTFT p50 / `+1.4 ms` total p50 (within measurement noise).
+- **`uncoordinated`** blew through the `7.5 GiB` controlled ceiling (`8.42 GiB` unified / `8.35 GiB` wired peak), spending **`3.80 s`** (`72` samples) continuously over cap.
+- **`global_mutex`** prevented over-cap excursions by serializing everything, but starved live `Qwen3.6-35B-A3B` requests to **`1,029.3 ms` p50 / `1,060.0 ms` p95 TTFT** (`2,116.8 ms` full-response p95) and stretched total wall time to **`23.80 s`**.
+- **`uma-sluice`** held **0 observed over-cap samples** at **`4.52 GiB` peak wired delta (`-46%`)**, delivered **`85.1 ms` p50 / `93.0 ms` p95 TTFT** (**12.1× / 11.4× faster** than `global_mutex`, within **`+4.8 ms` / `+6.1 ms`** of the isolated `direct_uncontended` baseline), and finished in **`18.34 s`** (**`-22.9%`** faster makespan than `global_mutex` and within `0.48 s` of reckless `uncoordinated`) via `26` cooperative reclaim events (`4` clean `checkpoint()` yields, `0` HTTP 503 retries).
+
+Reproduce against your own local OpenAI-compatible server with [`benchmarks/real_workloads.py`](benchmarks/real_workloads.py); raw machine-readable measurements live in [`benchmarks/results/m5_max_real_workloads.json`](benchmarks/results/m5_max_real_workloads.json).
 
 ### Controlled Simulation (`python benchmarks/three_processes.py --mode sim`)
+
+Three workloads running the exact same total work (`6` interactive bursts + `12` batch steps + `20` background steps) against a `28 GiB` budget (`36 GiB` combined peak: `18 GiB` interactive + `12 GiB` batch + `6 GiB` background):
 
 | Arm | Peak Combined | Budget Overruns | Interactive Admit p50 | Interactive Admit p95 | Reclaims Issued | Wall Time |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -210,14 +238,9 @@ Three independent workloads running the **exact same total work** (`6` interacti
 | `global_mutex` *(serial baseline)* | 18.0 GiB | 0 | 0.0 ms | 1007.5 ms | 0 | 1.70 s |
 | **`sluice`** | **24.0 GiB** | **0** | **36.0 ms** | **41.7 ms** | **36** | **1.00 s** |
 
-`global_mutex` prevents overruns by serializing everything, but because a plain lock is priority-blind, background and batch steps starve interactive arrivals (`1007.5 ms` p95 tail wait) and stretch completion to `1.70 s`. Sluice achieves **0 budget overruns**, **24× lower interactive p95 wait latency** (`41.7 ms`), and **1.7× faster wall time** (`1.00 s`) by safely overlapping compatible workloads (`18 + 6 = 24 GiB <= 28 GiB`) while cooperatively yielding the `12 GiB` batch job when interactive bursts arrive.
+### Synthetic Metal Reclaim Verification (`python benchmarks/three_processes.py --mode metal`)
 
-### Real Apple Silicon Metal Run (`python benchmarks/three_processes.py --mode metal`)
-
-Verified on `arm64` / `macOS-27.3.1-arm64` (128 GiB unified RAM, `mlx 0.32.5`) with 3 separate OS processes allocating real MLX Metal GPU arrays (`1.0 GiB` background + `1.5 GiB` batch + `2.0 GiB` interactive = `4.5 GiB` against a `3.55 GiB` controlled headroom):
-- Background and batch workers acquired in `0.43 ms` and `0.39 ms` and allocated live Metal arrays.
-- When the `2.0 GiB` interactive worker arrived, Sluice escalated `trim` → `unwire` → `yield` across the lower-priority workers (`6` reclaims issued). Because Sluice trusts kernel `host_statistics64()` wired-page accounting rather than optimistic client claims, interactive admission waited until macOS returned the freed Metal pages (`941.4 ms`), then both lower-priority workers resumed cleanly after the interactive burst finished — **0 Metal OOMs**.
-- Raw machine-readable artifacts live in [`benchmarks/results/`](benchmarks/results/).
+Verified on `arm64` / `macOS-27.3.1-arm64` (`128 GiB` unified RAM, `mlx 0.32.5`) with 3 separate OS processes allocating MLX Metal GPU arrays (`1.0 GiB` background + `1.5 GiB` batch + `2.0 GiB` interactive = `4.5 GiB` against `3.55 GiB` controlled headroom): Sluice escalated `trim` → `unwire` → `yield` (`6` reclaims), waited for macOS `host_statistics64()` wired-page drop (`941.4 ms`), then resumed both lower-priority workers with **0 Metal OOMs**. Raw artifacts live in [`benchmarks/results/`](benchmarks/results/).
 
 ---
 

@@ -220,6 +220,151 @@ class TestEngineInvariants(unittest.TestCase):
         self.assertEqual(len(c4), 1)
         self.assertEqual(c4[0].level, ReclaimLevel.EVICT)
 
+    def test_unattributed_external_wired_growth_does_not_erase_managed_gpu_promise(self) -> None:
+        """Astra P0 regression: 12 GiB unified headroom, 7.5 GiB wired headroom (0.5 GiB guard -> 7.0 GiB usable).
+        Client 1 reserves 5 GiB without materializing; an external unrelated process wires +2 GiB;
+        Client 2 requesting 2 GiB MUST be denied (preventing a 9 GiB > 7.5 GiB wired overrun).
+        Conversely, when Client 1 itself materializes +2 GiB, Client 2 IS admitted cleanly.
+        """
+        tel = SimulatedTelemetry(
+            memsize_bytes=64 * GIB,
+            base_used_bytes=20 * GIB,
+            base_wired_bytes=10 * GIB,
+        )
+        tel.register_process(1101, footprint_bytes=0)
+        tel.register_process(1102, footprint_bytes=0)
+        id1 = ProcessIdentity(uid=os.getuid(), pid=1101, pidversion=1, start_abstime=1000)
+        id2 = ProcessIdentity(uid=os.getuid(), pid=1102, pidversion=1, start_abstime=1001)
+        budgets = Budgets(
+            memsize_bytes=64 * GIB,
+            unified_limit_bytes=32 * GIB,           # 12 GiB unified headroom above 20 GiB base
+            gpu_wired_limit_bytes=int(17.5 * GIB),  # 7.5 GiB wired headroom above 10 GiB base
+            guard_unified_bytes=0,
+            guard_gpu_bytes=int(0.5 * GIB),         # 7.0 GiB usable wired headroom
+        )
+        eng = SluiceEngine(tel, budgets)
+
+        # Client 1 reserves 5 GiB unified / 5 GiB GPU without materializing (footprint remains 0)
+        r1 = eng.try_acquire(
+            conn_id="c1",
+            client_name="client1",
+            runtime="mlx",
+            label="c1-unmaterialized",
+            identity=id1,
+            unified_bytes=5 * GIB,
+            gpu_bytes=5 * GIB,
+        )
+        self.assertTrue(r1.granted)
+
+        # Unrelated external process wires +2 GiB (pid 1101 footprint is still 0!)
+        tel.external_wired_bytes = 2 * GIB
+        hr_ext = eng.headroom()
+        self.assertEqual(hr_ext["unmaterialized_gpu_bytes"], 5 * GIB)
+        self.assertEqual(hr_ext["gpu_available_bytes"], 0)
+
+        # Client 2 requesting 2 GiB MUST be denied (5 + 2 + 2 = 9 GiB > 7.0 GiB usable!)
+        r2_denied = eng.try_acquire(
+            conn_id="c2",
+            client_name="client2",
+            runtime="mlx",
+            label="c2-blocked",
+            identity=id2,
+            unified_bytes=2 * GIB,
+            gpu_bytes=2 * GIB,
+        )
+        self.assertFalse(r2_denied.granted)
+        self.assertEqual(r2_denied.error_code, "insufficient_memory")
+
+        # Now test the converse: external growth is 0, and Client 1 ITSELF materializes 2 GiB wired!
+        tel.external_wired_bytes = 0
+        tel.materialize(1101, 2 * GIB, wired_delta_bytes=2 * GIB)
+        hr_mat = eng.headroom()
+        self.assertEqual(hr_mat["unmaterialized_gpu_bytes"], 3 * GIB)
+        self.assertEqual(hr_mat["gpu_available_bytes"], 2 * GIB)
+
+        r2_ok = eng.try_acquire(
+            conn_id="c2",
+            client_name="client2",
+            runtime="mlx",
+            label="c2-admitted",
+            identity=id2,
+            unified_bytes=2 * GIB,
+            gpu_bytes=2 * GIB,
+        )
+        self.assertTrue(r2_ok.granted)
+
+    def test_reclaim_ladder_never_restarts_at_trim_when_gpu_deficit_clears(self) -> None:
+        """Astra P1 regression: When `unwire` clears `need_gpu_bytes` to 0 while `need_unified_bytes`
+        remains > 0, `UNWIRE` drops out of the rebuilt candidate ladder; `_next_reclaim_level` MUST
+        advance monotonically by severity rank (`SHED` / `YIELD`) and never regress back to `TRIM`.
+        """
+        tel, _, eng = self._make_engine()
+        tel.register_process(402, footprint_bytes=0)
+        tel.register_process(403, footprint_bytes=0)
+        id_a = ProcessIdentity(uid=os.getuid(), pid=402, pidversion=1, start_abstime=1000)
+        id_b = ProcessIdentity(uid=os.getuid(), pid=403, pidversion=1, start_abstime=1001)
+
+        # Case A: caps=("trim", "unwire", "yield") -> TRIM -> UNWIRE -> YIELD (not TRIM!)
+        out_a = eng.try_acquire(
+            conn_id="ca",
+            client_name="bg-a",
+            runtime="mlx",
+            label="bg-a",
+            identity=id_a,
+            unified_bytes=24 * GIB,
+            gpu_bytes=20 * GIB,
+            priority=Priority.BACKGROUND,
+            preemptible=True,
+            caps=("trim", "unwire", "yield"),
+        )
+        self.assertTrue(out_a.granted and out_a.lease is not None)
+        lid_a = out_a.lease.lease_id
+
+        s1 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=8 * GIB)
+        self.assertEqual(s1[0].level, ReclaimLevel.TRIM)
+        eng.note_reclaimed(conn_id="ca", lease_id=lid_a, level="trim", freed_est_bytes=1 * GIB)
+
+        s2 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=8 * GIB)
+        self.assertEqual(s2[0].level, ReclaimLevel.UNWIRE)
+        eng.note_reclaimed(conn_id="ca", lease_id=lid_a, level="unwire", new_gpu_limit_bytes=s2[0].target_gpu_limit_bytes)
+
+        # GPU deficit is now 0 while unified deficit is still 8 GiB!
+        s3 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=0)
+        self.assertEqual(len(s3), 1)
+        self.assertEqual(s3[0].level, ReclaimLevel.YIELD)
+        eng.release(conn_id="ca", lease_id=lid_a)
+
+        # Case B: caps=("trim", "unwire", "shed", "yield") -> TRIM -> UNWIRE -> SHED -> YIELD
+        out_b = eng.try_acquire(
+            conn_id="cb",
+            client_name="bg-b",
+            runtime="mlx",
+            label="bg-b",
+            identity=id_b,
+            unified_bytes=24 * GIB,
+            gpu_bytes=20 * GIB,
+            priority=Priority.BACKGROUND,
+            preemptible=True,
+            caps=("trim", "unwire", "shed", "yield"),
+        )
+        self.assertTrue(out_b.granted and out_b.lease is not None)
+        lid_b = out_b.lease.lease_id
+
+        b1 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=8 * GIB)
+        self.assertEqual(b1[0].level, ReclaimLevel.TRIM)
+        eng.note_reclaimed(conn_id="cb", lease_id=lid_b, level="trim")
+
+        b2 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=8 * GIB)
+        self.assertEqual(b2[0].level, ReclaimLevel.UNWIRE)
+        eng.note_reclaimed(conn_id="cb", lease_id=lid_b, level="unwire", new_gpu_limit_bytes=b2[0].target_gpu_limit_bytes)
+
+        b3 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=0)
+        self.assertEqual(b3[0].level, ReclaimLevel.SHED)
+        eng.note_reclaimed(conn_id="cb", lease_id=lid_b, level="shed")
+
+        b4 = eng.plan_reclaim(requester_priority=Priority.INTERACTIVE, need_unified_bytes=8 * GIB, need_gpu_bytes=0)
+        self.assertEqual(b4[0].level, ReclaimLevel.YIELD)
+
     def test_warming_window_accepts_reattach_and_blocks_new_grants(self) -> None:
         tel, _, eng = self._make_engine(warming=True)
         tel.register_process(501, footprint_bytes=12 * GIB)

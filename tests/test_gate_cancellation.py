@@ -33,6 +33,7 @@ import time
 import unittest
 
 from sluice import (
+    Broker,
     Budgets,
     GIB,
     GateConfig,
@@ -105,7 +106,7 @@ class TestGateCancellationAndOwnership(unittest.TestCase):
         self._td.cleanup()
 
     def test_version_is_0_2_2(self) -> None:
-        self.assertEqual(__version__, "0.2.2")
+        self.assertEqual(__version__, "0.2.3")
 
     def test_connection_close_upstream_observes_eof_immediately_without_gc(self) -> None:
         """Test 1: HTTP/1.1 `Connection: close` upstream detaches `conn.sock` onto `resp.fp`;
@@ -969,6 +970,239 @@ class TestGateCancellationAndOwnership(unittest.TestCase):
             gate.stop()
             upstream.shutdown()
             upstream.server_close()
+
+    def test_single_ingress_deadline_spans_admission_wait_and_upstream(self) -> None:
+        """Astra P1 regression: `request_deadline_s` starts at HTTP ingress so `wait_s` and
+        upstream duration share ONE monotonic deadline (never stacking `wait_s + request_deadline_s`),
+        returning HTTP 504 if the deadline expires during admission wait or remaining upstream prefill.
+        """
+        upstream_delay_s = {"val": 0.0}
+
+        class _ConfigurableDelayUpstream(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or "0")
+                if n > 0:
+                    _ = self.rfile.read(n)
+                delay = upstream_delay_s["val"]
+                if delay > 0:
+                    time.sleep(delay)
+                out = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), _ConfigurableDelayUpstream)
+        threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+        gate = SluiceGateServer(
+            GateConfig(
+                upstream_url=f"http://127.0.0.1:{upstream.server_address[1]}",
+                listen_host="127.0.0.1",
+                listen_port=0,
+                socket_path=self.sock,
+                request_memory_bytes=16 * GIB,
+                request_gpu_bytes=16 * GIB,
+                priority=Priority.INTERACTIVE,
+                wait_s=5.0,
+                request_deadline_s=0.18,
+            )
+        )
+        gate.start()
+        try:
+            body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+
+            # Part A: Blocker holds full 24 GiB budget -> admission wait capped by request_deadline_s=0.18s
+            # (does NOT wait 5.0s!), returning HTTP 504 request_deadline_exceeded!
+            with Broker.connect(self.sock, client_name="blocker") as blocker:
+                with blocker.lease(memory="24GiB", gpu="24GiB", priority="interactive", preemptible=False):
+                    t0 = time.monotonic()
+                    conn_a = http.client.HTTPConnection("127.0.0.1", gate.port, timeout=3.0)
+                    conn_a.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+                    resp_a = conn_a.getresponse()
+                    err_a = json.loads(resp_a.read().decode("utf-8"))
+                    conn_a.close()
+                    dt_a = time.monotonic() - t0
+                    self.assertEqual(resp_a.status, 504)
+                    self.assertEqual(err_a["error"]["code"], "request_deadline_exceeded")
+                    self.assertLess(dt_a, 0.55, f"Expected 504 near 0.18s deadline (not wait_s=5.0s), took {dt_a:.3f}s")
+            self.assertEqual(gate.stats["errors"], 1)
+
+            # Part B: Admission wait consumes 0.11s of the 0.18s budget, leaving ~0.07s for upstream;
+            # upstream takes 0.14s (each phase < 0.18s individually, sum 0.25s > 0.18s) -> MUST return 504!
+            upstream_delay_s["val"] = 0.14
+            holder_ready = threading.Event()
+
+            def _hold_briefly() -> None:
+                with Broker.connect(self.sock, client_name="brief-holder") as bh:
+                    with bh.lease(memory="24GiB", gpu="24GiB", priority="interactive", preemptible=False):
+                        holder_ready.set()
+                        time.sleep(0.11)
+
+            t_hold = threading.Thread(target=_hold_briefly, daemon=True)
+            t_hold.start()
+            self.assertTrue(holder_ready.wait(timeout=1.0))
+
+            t1 = time.monotonic()
+            conn_b = http.client.HTTPConnection("127.0.0.1", gate.port, timeout=3.0)
+            conn_b.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})
+            resp_b = conn_b.getresponse()
+            err_b = json.loads(resp_b.read().decode("utf-8"))
+            conn_b.close()
+            dt_b = time.monotonic() - t1
+            t_hold.join(timeout=1.0)
+
+            self.assertEqual(resp_b.status, 504)
+            self.assertEqual(err_b["error"]["code"], "request_deadline_exceeded")
+            self.assertLess(dt_b, 0.50, f"Combined admission + upstream exceeded 0.18s deadline in {dt_b:.3f}s")
+
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and self.daemon.engine.status()["active_lease_count"] > 0:
+                time.sleep(0.01)
+            self.assertEqual(self.daemon.engine.status()["active_lease_count"], 0)
+            self.assertEqual(gate.stats["errors"], 2)
+        finally:
+            gate.stop()
+            upstream.shutdown()
+            upstream.server_close()
+
+    def test_real_workloads_harness_telemetry_monitor_and_shared_503_deadline(self) -> None:
+        """Verify `benchmarks/real_workloads.py` upgrades: 12 default prompts, accurate Metal stress
+        worker labels, failed-sample skipping + gap/overrun duration accounting, and shared 503-retry deadline.
+        """
+        import importlib.util
+        import sys
+
+        bench_path = Path(__file__).resolve().parents[1] / "benchmarks" / "real_workloads.py"
+        spec = importlib.util.spec_from_file_location("real_workloads_bench", bench_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            sys.modules.pop(spec.name, None)
+
+        # 1. 12 distinct default prompts & accurate worker labels
+        self.assertEqual(len(mod.DEFAULT_PROMPTS), 12)
+        self.assertEqual(len(set(mod.select_prompts(12))), 12)
+        self.assertIn("metal_batch_stress", mod._MLX_WORKER_CODE)
+        self.assertIn("metal_bg_stress", mod._MLX_WORKER_CODE)
+        self.assertNotIn("batch_llm", mod._MLX_WORKER_CODE)
+        self.assertNotIn("bg_embed", mod._MLX_WORKER_CODE)
+
+        # 2. Telemetry monitor skips failed samples and tracks max_sample_gap_ms + overrun_duration_ms
+        sim_tel = SimulatedTelemetry(memsize_bytes=64 * GIB, base_used_bytes=10 * GIB, base_wired_bytes=10 * GIB)
+        sim_tel.register_process(901, footprint_bytes=0)
+        stats = mod.TelemetryMonitorStats()
+        p_mono, p_over = mod.sample_telemetry_step(
+            sim_tel,
+            base_used_unified_bytes=10 * GIB,
+            base_wired_bytes=10 * GIB,
+            headroom_gib=4.0,
+            stats=stats,
+            prev_sample_mono=None,
+            prev_was_overrun=False,
+            now_mono=10.00,
+        )
+        # Failed sample at t=10.05 must be counted in samples_failed and skipped from delta arrays
+        sim_tel.fail_sample_error = "transient_kern_failure"
+        p_mono, p_over = mod.sample_telemetry_step(
+            sim_tel,
+            base_used_unified_bytes=10 * GIB,
+            base_wired_bytes=10 * GIB,
+            headroom_gib=4.0,
+            stats=stats,
+            prev_sample_mono=p_mono,
+            prev_was_overrun=p_over,
+            now_mono=10.05,
+        )
+        sim_tel.fail_sample_error = None
+        # Overrun excursion (+5 GiB > 4 GiB headroom) across t=10.12 and t=10.17, clearing at t=10.22
+        sim_tel.materialize(901, 5 * GIB, wired_delta_bytes=5 * GIB)
+        p_mono, p_over = mod.sample_telemetry_step(
+            sim_tel,
+            base_used_unified_bytes=10 * GIB,
+            base_wired_bytes=10 * GIB,
+            headroom_gib=4.0,
+            stats=stats,
+            prev_sample_mono=p_mono,
+            prev_was_overrun=p_over,
+            now_mono=10.12,
+        )
+        p_mono, p_over = mod.sample_telemetry_step(
+            sim_tel,
+            base_used_unified_bytes=10 * GIB,
+            base_wired_bytes=10 * GIB,
+            headroom_gib=4.0,
+            stats=stats,
+            prev_sample_mono=p_mono,
+            prev_was_overrun=p_over,
+            now_mono=10.17,
+        )
+        sim_tel.materialize(901, -5 * GIB, wired_delta_bytes=-5 * GIB)
+        p_mono, p_over = mod.sample_telemetry_step(
+            sim_tel,
+            base_used_unified_bytes=10 * GIB,
+            base_wired_bytes=10 * GIB,
+            headroom_gib=4.0,
+            stats=stats,
+            prev_sample_mono=p_mono,
+            prev_was_overrun=p_over,
+            now_mono=10.22,
+        )
+        summary = stats.to_summary_dict(4.0)
+        self.assertEqual(summary["samples_total"], 5)
+        self.assertEqual(summary["samples_ok"], 4)
+        self.assertEqual(summary["samples_failed"], 1)
+        self.assertEqual(summary["overrun_samples"], 2)
+        self.assertAlmostEqual(summary["max_sample_gap_ms"], 120.0, places=1)
+        self.assertGreater(summary["overrun_duration_ms"], 100.0)
+
+        # 3. Shared per-request deadline across repeated 503 Retry-After responses
+        class _Always503Server(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length") or "0")
+                if n > 0:
+                    _ = self.rfile.read(n)
+                out = b'{"error":{"code":"insufficient_unified_memory"}}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(out)))
+                self.send_header("Retry-After", "1")
+                self.send_header("retry-after-ms", "70")
+                self.end_headers()
+                self.wfile.write(out)
+
+        srv_503 = ThreadingHTTPServer(("127.0.0.1", 0), _Always503Server)
+        threading.Thread(target=srv_503.serve_forever, daemon=True).start()
+        try:
+            t_r0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                mod._stream_chat_ttft(
+                    f"http://127.0.0.1:{srv_503.server_address[1]}",
+                    "test-model",
+                    "hello",
+                    retry_503=True,
+                    request_deadline_s=0.18,
+                    max_retries=20,
+                )
+            dt_r = time.monotonic() - t_r0
+            self.assertLess(dt_r, 0.45, f"Shared 503 retry deadline should expire near 0.18s, took {dt_r:.3f}s")
+        finally:
+            srv_503.shutdown()
+            srv_503.server_close()
 
     def test_p2_alternating_tls_want_write_read_and_registration_failure_degraded_fallback(self) -> None:
         """P2: Verify alternating `SSLWantWriteError` / `SSLWantReadError` transitions AND bounded 50 ms

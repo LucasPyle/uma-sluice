@@ -16,7 +16,8 @@ Hardening guarantees:
   bytes still outstanding increments `errors` and forces `close_connection = True` so
   downstream HTTP/1.1 keep-alive clients never hang awaiting missing bytes.
 - Supports both per-read upstream inactivity timeouts (`upstream_timeout_s`) and optional
-  absolute end-to-end request duration bounds (`request_deadline_s`).
+  single end-to-end ingress request deadlines (`request_deadline_s`) spanning body read,
+  broker admission wait, upstream prefill/streaming, and downstream writes.
 - Rejects `Transfer-Encoding` on incoming requests (`HTTP 501` + `Connection: close`) and closes
   connections on early error responses to prevent request smuggling.
 - Enforces DNS-rebinding protection (validates loopback `Host` header when bound to loopback).
@@ -95,7 +96,7 @@ class GateConfig:
     max_body_bytes: int = 8 * MIB
     # Per-read upstream inactivity timeout (maximum silent gap between upstream socket reads)
     upstream_timeout_s: float = 300.0
-    # Optional absolute end-to-end upstream request duration bound across headers + full body
+    # Optional single end-to-end ingress request deadline across body read, broker admission wait, upstream, and downstream writes
     request_deadline_s: float | None = None
     client_timeout_s: float = 60.0
     # Treat downstream receive-side TCP FIN/EOF as immediate cancellation (set False for SHUT_WR half-close clients)
@@ -201,18 +202,25 @@ def _parse_upstream_content_length(resp: http.client.HTTPResponse) -> int | None
 
 def _format_error_body(path: str, code: str, message: str) -> bytes:
     """SDK-compatible local error body (OpenAI or Anthropic shape)."""
+    server_codes = ("insufficient_unified_memory", "broker_unavailable", "upstream_unavailable", "request_deadline_exceeded")
     if path == "/v1/messages":
+        if code in ("insufficient_unified_memory", "broker_unavailable"):
+            ant_type = "overloaded_error"
+        elif code in server_codes:
+            ant_type = "api_error"
+        else:
+            ant_type = "invalid_request_error"
         body = {
             "type": "error",
             "error": {
-                "type": "overloaded_error" if code in ("insufficient_unified_memory", "broker_unavailable") else "invalid_request_error",
+                "type": ant_type,
                 "message": message,
             },
         }
     else:
         body = {
             "error": {
-                "type": "server_error" if code in ("insufficient_unified_memory", "broker_unavailable") else "invalid_request_error",
+                "type": "server_error" if code in server_codes else "invalid_request_error",
                 "code": code,
                 "message": message,
             },
@@ -819,10 +827,29 @@ class SluiceGateServer:
                 except (BrokenPipeError, ConnectionResetError) as exc:
                     raise _ClientDisconnectedError("downstream client disconnected during write") from exc
 
-            def _proxy_pass_through(self, method: str, target_path: str, raw_body: bytes | None, extra_headers: dict[str, str] | None = None) -> None:
+            def _proxy_pass_through(
+                self,
+                method: str,
+                target_path: str,
+                raw_body: bytes | None,
+                extra_headers: dict[str, str] | None = None,
+                *,
+                abs_deadline: float | None = None,
+            ) -> None:
                 if gate.config.cancel_on_client_eof and _probe_client_state(self.connection) == "disconnected":
                     gate._inc("client_aborts")
                     self.close_connection = True
+                    return
+
+                if abs_deadline is None and gate.config.request_deadline_s is not None:
+                    abs_deadline = time.monotonic() + gate.config.request_deadline_s
+                if abs_deadline is not None and time.monotonic() >= abs_deadline:
+                    gate._inc("errors")
+                    self._send_json(
+                        504,
+                        _format_error_body(target_path, "request_deadline_exceeded", "Request deadline exceeded before upstream dispatch"),
+                        close=True,
+                    )
                     return
 
                 fwd_headers: dict[str, str] = {}
@@ -834,11 +861,6 @@ class SluiceGateServer:
                 if raw_body is not None:
                     fwd_headers["Content-Length"] = str(len(raw_body))
 
-                abs_deadline = (
-                    time.monotonic() + gate.config.request_deadline_s
-                    if gate.config.request_deadline_s is not None
-                    else None
-                )
                 orig_client_timeout = self.connection.gettimeout()
                 conn: http.client.HTTPConnection | None = None
                 resp: http.client.HTTPResponse | None = None
@@ -922,7 +944,18 @@ class SluiceGateServer:
                         try:
                             if self.connection.fileno() >= 0:
                                 self.connection.settimeout(orig_client_timeout)
-                            self._send_json(502, _format_error_body(target_path, "upstream_unavailable", f"Upstream error: {exc}"), close=True)
+                            if isinstance(exc, TimeoutError) and abs_deadline is not None and time.monotonic() >= abs_deadline:
+                                self._send_json(
+                                    504,
+                                    _format_error_body(target_path, "request_deadline_exceeded", f"Request deadline exceeded: {exc}"),
+                                    close=True,
+                                )
+                            else:
+                                self._send_json(
+                                    502,
+                                    _format_error_body(target_path, "upstream_unavailable", f"Upstream error: {exc}"),
+                                    close=True,
+                                )
                         except OSError:
                             pass
                 finally:
@@ -939,6 +972,11 @@ class SluiceGateServer:
                             conn.close()
 
             def do_GET(self) -> None:
+                ingress_deadline = (
+                    time.monotonic() + gate.config.request_deadline_s
+                    if gate.config.request_deadline_s is not None
+                    else None
+                )
                 if not self._check_host():
                     return
                 norm = _normalize_path(self.path)
@@ -954,9 +992,14 @@ class SluiceGateServer:
                     gate._inc("rejected_403")
                     self._send_json(403, _format_error_body(norm, "privacy_policy_rejected", "Non-gated GET endpoints are blocked in isolated privacy modes"), close=True)
                     return
-                self._proxy_pass_through("GET", self.path, None)
+                self._proxy_pass_through("GET", self.path, None, abs_deadline=ingress_deadline)
 
             def do_POST(self) -> None:
+                ingress_deadline = (
+                    time.monotonic() + gate.config.request_deadline_s
+                    if gate.config.request_deadline_s is not None
+                    else None
+                )
                 gate._inc("requests")
                 if not gate._req_sem.acquire(blocking=False):
                     gate._inc("denied_503")
@@ -968,11 +1011,11 @@ class SluiceGateServer:
                     )
                     return
                 try:
-                    self._handle_post()
+                    self._handle_post(ingress_deadline)
                 finally:
                     gate._req_sem.release()
 
-            def _handle_post(self) -> None:
+            def _handle_post(self, ingress_deadline: float | None = None) -> None:
                 if not self._check_host():
                     return
                 norm = _normalize_path(self.path)
@@ -994,7 +1037,42 @@ class SluiceGateServer:
                 if body_len < 0 or body_len > gate.config.max_body_bytes:
                     self._send_json(413, _format_error_body(norm, "payload_too_large", f"request body exceeds {gate.config.max_body_bytes} bytes"), close=True)
                     return
-                raw_body = self.rfile.read(body_len) if body_len > 0 else b""
+
+                if body_len > 0:
+                    orig_body_timeout = self.connection.gettimeout()
+                    try:
+                        if ingress_deadline is not None:
+                            rem_body = ingress_deadline - time.monotonic()
+                            if rem_body <= 0:
+                                gate._inc("errors")
+                                self._send_json(
+                                    504,
+                                    _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded before reading request body"),
+                                    close=True,
+                                )
+                                return
+                            eff_body_t = rem_body if orig_body_timeout is None else min(orig_body_timeout, rem_body)
+                            self.connection.settimeout(max(0.005, eff_body_t))
+                        raw_body = self.rfile.read(body_len)
+                    except TimeoutError:
+                        gate._inc("errors")
+                        if ingress_deadline is not None and time.monotonic() >= ingress_deadline:
+                            self._send_json(
+                                504,
+                                _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded while reading request body"),
+                                close=True,
+                            )
+                        else:
+                            self.close_connection = True
+                        return
+                    finally:
+                        try:
+                            if self.connection.fileno() >= 0:
+                                self.connection.settimeout(orig_body_timeout)
+                        except OSError:
+                            pass
+                else:
+                    raw_body = b""
 
                 if gate.config.privacy_mode != PrivacyMode.SHARED and norm not in ISOLATED_GATED_PATHS:
                     gate._inc("rejected_403")
@@ -1002,7 +1080,7 @@ class SluiceGateServer:
                     return
 
                 if norm not in GATED_PATHS:
-                    self._proxy_pass_through("POST", self.path, raw_body)
+                    self._proxy_pass_through("POST", self.path, raw_body, abs_deadline=ingress_deadline)
                     return
 
                 try:
@@ -1050,6 +1128,18 @@ class SluiceGateServer:
                     return
 
                 model_label = str(payload.get("model") or "gate-req")[:48]
+                broker_connect_timeout = max(5.0, gate.config.wait_s + 2.0)
+                if ingress_deadline is not None:
+                    rem_connect = ingress_deadline - time.monotonic()
+                    if rem_connect <= 0:
+                        gate._inc("errors")
+                        self._send_json(
+                            504,
+                            _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded before broker connection"),
+                            close=True,
+                        )
+                        return
+                    broker_connect_timeout = max(0.05, min(broker_connect_timeout, rem_connect))
 
                 try:
                     broker = Broker.connect(
@@ -1057,9 +1147,17 @@ class SluiceGateServer:
                         client_name=f"gate:{model_label}",
                         runtime="gate",
                         caps=(),
-                        timeout=max(5.0, gate.config.wait_s + 2.0),
+                        timeout=broker_connect_timeout,
                     )
                 except BrokerUnavailable as exc:
+                    if ingress_deadline is not None and time.monotonic() >= ingress_deadline:
+                        gate._inc("errors")
+                        self._send_json(
+                            504,
+                            _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded while connecting to broker"),
+                            close=True,
+                        )
+                        return
                     gate._inc("denied_503")
                     self._send_json(
                         503,
@@ -1070,13 +1168,26 @@ class SluiceGateServer:
 
                 try:
                     with broker:
+                        acquire_wait_s = gate.config.wait_s
+                        if ingress_deadline is not None:
+                            rem_wait = ingress_deadline - time.monotonic()
+                            if rem_wait <= 0:
+                                gate._inc("errors")
+                                self._send_json(
+                                    504,
+                                    _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded before broker admission"),
+                                    close=True,
+                                )
+                                return
+                            acquire_wait_s = min(gate.config.wait_s, max(0.0, rem_wait))
+
                         try:
                             lease = broker.acquire(
                                 memory=uni_bytes,
                                 gpu=gpu_bytes,
                                 priority=gate.config.priority,
                                 preemptible=False,
-                                wait=gate.config.wait_s,
+                                wait=acquire_wait_s,
                                 label=f"gate:{model_label}",
                             )
                         except AdmissionDenied as exc:
@@ -1096,6 +1207,14 @@ class SluiceGateServer:
                                     close=True,
                                 )
                                 return
+                            if ingress_deadline is not None and time.monotonic() >= ingress_deadline:
+                                gate._inc("errors")
+                                self._send_json(
+                                    504,
+                                    _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded while waiting for memory admission"),
+                                    close=True,
+                                )
+                                return
                             gate._inc("denied_503")
                             retry_ms = int(exc.retry_after_ms or 2000)
                             retry_s = max(1, int(math.ceil(retry_ms / 1000.0)))
@@ -1106,10 +1225,34 @@ class SluiceGateServer:
                             )
                             return
 
+                        if ingress_deadline is not None and time.monotonic() >= ingress_deadline:
+                            with lease:
+                                gate._inc("errors")
+                                self._send_json(
+                                    504,
+                                    _format_error_body(norm, "request_deadline_exceeded", "Request deadline exceeded immediately after broker admission"),
+                                    close=True,
+                                )
+                            return
+
                         gate._inc("admitted")
                         with lease:
-                            self._proxy_pass_through("POST", norm, raw_body, extra_headers=extra_headers)
+                            self._proxy_pass_through(
+                                "POST",
+                                norm,
+                                raw_body,
+                                extra_headers=extra_headers,
+                                abs_deadline=ingress_deadline,
+                            )
                 except SluiceError as exc:
+                    if ingress_deadline is not None and time.monotonic() >= ingress_deadline:
+                        gate._inc("errors")
+                        self._send_json(
+                            504,
+                            _format_error_body(norm, "request_deadline_exceeded", f"Request deadline exceeded: {exc.message}"),
+                            close=True,
+                        )
+                        return
                     gate._inc("denied_503")
                     self._send_json(
                         503,

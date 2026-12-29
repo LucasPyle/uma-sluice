@@ -4,6 +4,16 @@ All notable changes to `uma-sluice` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] — 2026-12-28
+
+### Fixed
+- **Footprint-attributed GPU wired accounting (`src/sluice/engine.py`):** Bounded host `wired_bytes` growth credited against outstanding managed GPU reservations by the measured physical footprint growth (`sum_m_gpu_gens`) of active GPU-holding process generations, preventing unrelated external process wired-memory spikes from implicitly erasing managed GPU promises.
+- **Monotonic reclaim ladder progression (`src/sluice/engine.py`):** Ranked reclaim actions canonically (`trim < unwire < shed < yield < evict`) so shifting deficits (e.g., GPU wired deficit clearing while unified deficit remains) always advance monotonically instead of restarting at `trim`.
+- **Single absolute ingress deadline (`src/sluice/gate.py`):** Established `request_deadline_s` at HTTP ingress and threaded the remaining budget across request-body reading, broker admission wait, upstream streaming, and downstream writes so `wait_s` and `request_deadline_s` never stack.
+
+### Added
+- **Live multi-process Apple M5 Max contention benchmark (`benchmarks/real_workloads.py`, `benchmarks/results/m5_max_real_workloads.json`, `docs/assets/real-workloads-benchmark.png`):** Pairs a live OpenAI-compatible inference server (`oMLX` serving `Qwen3.6-35B-A3B-4bit-DWQ` through `sluice gate`, `n=12` requests/arm + isolated `direct_uncontended` and `gate_uncontended` baselines) against two real MLX Metal allocation-and-compute stress workers under `20 Hz` `host_statistics64()` kernel monitoring.
+
 ## [0.2.2] — 2026-12-28
 
 ### Fixed

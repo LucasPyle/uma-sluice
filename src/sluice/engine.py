@@ -8,12 +8,16 @@ Core invariants (verified against an independent accounting oracle):
    true occupancy.
 2. Process-generation keyed accounting `(uid, pid, pidversion, start_abstime)`:
    A reused PID can never inherit an earlier process's baseline or leases.
-3. Independent GPU wired accounting (CPU RAM never credits GPU wired budget):
+3. Independent & footprint-attributed GPU wired accounting:
    When the first active GPU lease is granted, `W_0 = s.wired_bytes` is recorded.
-   While GPU leases remain active, `U_gpu = max(0, R_gpu - max(0, s.wired_bytes - W_0))`,
-   so `effective_gpu = s.wired_bytes + U_gpu = max(s.wired_bytes, W_0 + R_gpu)`.
-   Ordinary CPU RAM growth does not change `s.wired_bytes` and therefore can never
-   prematurely release GPU wired reservations.
+   While GPU leases remain active, host wired growth `max(0, s.wired_bytes - W_0)`
+   is credited against outstanding GPU reservations ONLY up to the measured physical
+   footprint growth `sum_g min(M_g, R_gpu,g)` of active GPU-holding generations:
+   `attr_wired = min(max(0, s.wired_bytes - W_0), sum_{g: R_gpu,g > 0} min(M_g, R_gpu,g))`,
+   `U_gpu = max(0, R_gpu - attr_wired)`.
+   Thus ordinary CPU RAM growth (`s.wired_bytes == W_0`) never unlocks GPU wired
+   reservations, AND unrelated external wired allocations (`M_g == 0`) can never
+   silently erase unmaterialized managed GPU promises.
 4. Conservative disconnect & fail-closed telemetry:
    Distinguishes confirmed exit (`ESRCH` / generation mismatch) from inspection
    errors (`EPERM`, kept conservatively). Multi-lease disconnects reconcile only
@@ -44,6 +48,15 @@ from .types import (
 from .units import require_non_negative_int
 
 GenKey = tuple[int, int, int | None, int | None]
+
+
+_RECLAIM_SEVERITY_RANK: dict[ReclaimLevel, int] = {
+    ReclaimLevel.TRIM: 0,
+    ReclaimLevel.UNWIRE: 1,
+    ReclaimLevel.SHED: 2,
+    ReclaimLevel.YIELD: 3,
+    ReclaimLevel.EVICT: 4,
+}
 
 
 def _gen_key(ident: ProcessIdentity) -> GenKey:
@@ -221,8 +234,11 @@ class SluiceEngine:
 
         - Unified: per-generation `max(0, R_unified - M_gen)` where `M_gen` was measured
           strictly before `snap.used_unified_bytes`.
-        - GPU wired: independent of CPU footprint! Uses `max(0, R_gpu - max(0, snap.wired_bytes - W_0))`,
-          so ordinary CPU RAM allocation can never release GPU wired promises.
+        - GPU wired: host wired growth `max(0, snap.wired_bytes - W_0)` is bounded by
+          `sum_m_gpu_gens` (the measured physical footprint growth of active GPU-holding
+          process generations, capped per generation by its active GPU reservation).
+          Ordinary CPU RAM growth (`wired_growth == 0`) never credits GPU budget, and
+          unrelated external wired growth (`M_gen == 0`) never erases managed GPU promises.
         """
         by_gen: dict[GenKey, list[LeaseRecord]] = {}
         r_gpu_total = 0
@@ -231,8 +247,10 @@ class SluiceEngine:
             r_gpu_total += lease.current_gpu_limit_bytes
 
         u_unified_total = 0
+        sum_m_gpu_gens = 0
         for gk, leases in by_gen.items():
             r_unified = sum(l.unified_bytes for l in leases)
+            r_gpu_gen = sum(l.current_gpu_limit_bytes for l in leases)
             base_fp = self._gen_baselines.get(gk, leases[0].baseline_footprint_bytes)
             fp = gen_fps.get(gk)
             if fp is None:
@@ -241,13 +259,16 @@ class SluiceEngine:
             else:
                 m_g = max(0, fp - base_fp)
             u_unified_total += max(0, r_unified - m_g)
+            if r_gpu_gen > 0:
+                sum_m_gpu_gens += min(m_g, r_gpu_gen)
 
         if r_gpu_total <= 0:
             u_gpu_total = 0
         else:
             w0 = snap.wired_bytes if self._gpu_wired_baseline is None else self._gpu_wired_baseline
             wired_growth = max(0, snap.wired_bytes - w0)
-            u_gpu_total = max(0, r_gpu_total - wired_growth)
+            attributed_wired_growth = min(wired_growth, sum_m_gpu_gens)
+            u_gpu_total = max(0, r_gpu_total - attributed_wired_growth)
 
         return u_unified_total, u_gpu_total
 
@@ -821,12 +842,10 @@ class SluiceEngine:
             return None
         if tracker is None:
             return ladder[0]
-        try:
-            idx = ladder.index(tracker.level)
-        except ValueError:
-            return ladder[0]
-        if idx + 1 < len(ladder):
-            return ladder[idx + 1]
+        prev_rank = _RECLAIM_SEVERITY_RANK[tracker.level]
+        for candidate in ladder:
+            if _RECLAIM_SEVERITY_RANK[candidate] > prev_rank:
+                return candidate
         return None
 
     def note_reclaimed(
