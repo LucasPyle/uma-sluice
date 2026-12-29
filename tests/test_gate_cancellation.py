@@ -1252,12 +1252,23 @@ class TestGateCancellationAndOwnership(unittest.TestCase):
             )
             try:
                 self.assertFalse(reader.degraded_polling)
-                threading.Timer(0.02, lambda: up_b.sendall(b"p1")).start()
-                threading.Timer(0.05, lambda: up_b.sendall(b"-p2")).start()
+                def _send_ordered() -> None:
+                    time.sleep(0.02)
+                    up_b.sendall(b"p1")
+                    time.sleep(0.03)
+                    up_b.sendall(b"-p2")
+
+                sender = threading.Thread(target=_send_ordered, daemon=True)
+                sender.start()
                 buf = bytearray(32)
-                n1 = reader.readinto(buf)
-                n2 = reader.readinto(memoryview(buf)[n1:])
-                self.assertEqual(bytes(buf[: n1 + n2]), b"p1-p2")
+                total = 0
+                while total < 5:
+                    n = reader.readinto(memoryview(buf)[total:])
+                    if not n:
+                        break
+                    total += n
+                sender.join(timeout=2.0)
+                self.assertEqual(bytes(buf[:total]), b"p1-p2")
             finally:
                 reader.close()
 
