@@ -59,6 +59,11 @@ class _LeaseSpec:
     parent_lease_id: str | None
     apply: str | None
     wait_ms: int
+    pool: str | None = None
+    daemon_id: str | None = None
+    slot_kind: str | None = None
+    slot_group: str | None = None
+    slot_group_concurrency: int = 1
 
 
 class Lease:
@@ -209,6 +214,11 @@ class Lease:
             label=self._spec.label,
             target_pid=self._spec.target_pid,
             parent_lease_id=self._spec.parent_lease_id,
+            pool=self._spec.pool,
+            daemon_id=self._spec.daemon_id,
+            slot_kind=self._spec.slot_kind,
+            slot_group=self._spec.slot_group,
+            slot_group_concurrency=self._spec.slot_group_concurrency,
             apply=self._spec.apply,
             wait=wait_s,
             on_trim=self._on_trim,
@@ -467,6 +477,15 @@ class Broker:
                             payload["parent_lease_id"] = lease._spec.parent_lease_id
                         if lease._spec.target_pid is not None:
                             payload["target_pid"] = lease._spec.target_pid
+                        if lease._spec.pool is not None:
+                            payload["pool"] = lease._spec.pool
+                        if lease._spec.daemon_id is not None:
+                            payload["daemon_id"] = lease._spec.daemon_id
+                        if lease._spec.slot_kind is not None:
+                            payload["slot_kind"] = lease._spec.slot_kind
+                        if lease._spec.slot_group is not None:
+                            payload["slot_group"] = lease._spec.slot_group
+                            payload["slot_group_concurrency"] = lease._spec.slot_group_concurrency
                         self._rpc(payload, timeout=self.timeout)
                     except SluiceError as exc:
                         all_ok = False
@@ -525,7 +544,7 @@ class Broker:
             message = str(err.get("message") or "request failed")
             retry = err.get("retry_after_ms")
             detail = err.get("detail") if isinstance(err.get("detail"), dict) else {}
-            if code in ("exceeds_budget", "insufficient_memory", "memory_pressure", "thermal_pressure", "telemetry_unavailable", "warming", "queue_timeout"):
+            if code in ("exceeds_budget", "insufficient_memory", "memory_pressure", "thermal_pressure", "telemetry_unavailable", "warming", "queue_timeout", "slot_busy"):
                 raise AdmissionDenied(code, message, retry_after_ms=retry, detail=detail)
             raise SluiceError(code, message, retry_after_ms=retry, detail=detail)
         return reply
@@ -582,6 +601,11 @@ class Broker:
         label: str = "",
         target_pid: int | None = None,
         parent_lease_id: str | None = None,
+        pool: str | None = None,
+        daemon_id: str | None = None,
+        slot_kind: str | None = None,
+        slot_group: str | None = None,
+        slot_group_concurrency: int = 1,
         apply: str | None = None,
         on_trim: ReclaimHandler | None = None,
         on_unwire: ReclaimHandler | None = None,
@@ -621,6 +645,15 @@ class Broker:
             req["target_pid"] = int(target_pid)
         if parent_lease_id is not None:
             req["parent_lease_id"] = str(parent_lease_id)
+        if pool is not None:
+            req["pool"] = str(pool)
+        if daemon_id is not None:
+            req["daemon_id"] = str(daemon_id)
+        if slot_kind is not None:
+            req["slot_kind"] = str(slot_kind)
+        if slot_group is not None:
+            req["slot_group"] = str(slot_group)
+            req["slot_group_concurrency"] = max(1, int(slot_group_concurrency))
 
         reply = self._rpc(req, timeout=max(self.timeout, (wait_ms / 1000.0) + 2.0))
         spec = _LeaseSpec(
@@ -635,6 +668,11 @@ class Broker:
             parent_lease_id=parent_lease_id,
             apply=apply,
             wait_ms=wait_ms,
+            pool=pool,
+            daemon_id=daemon_id,
+            slot_kind=slot_kind,
+            slot_group=slot_group,
+            slot_group_concurrency=max(1, int(slot_group_concurrency)),
         )
         lease = Lease(
             self,

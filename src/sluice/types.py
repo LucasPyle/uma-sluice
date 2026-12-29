@@ -179,6 +179,9 @@ class Budgets:
     disconnect_grace_s: float = 1.5
     anti_thrash_hold_s: float = 5.0
     pressure_recovery_s: float = 5.0
+    pool_limits_bytes: dict[str, int] = field(default_factory=dict)
+    combined_pool_limit_bytes: int | None = None
+    slot_limits: dict[str, int] = field(default_factory=dict)
 
     @property
     def effective_mps_denominator_bytes(self) -> int:
@@ -199,6 +202,21 @@ class Budgets:
             raise ValueError("unified_limit_bytes must be in (0, memsize_bytes]")
         if self.gpu_wired_limit_bytes <= 0 or self.gpu_wired_limit_bytes > self.unified_limit_bytes:
             raise ValueError("gpu_wired_limit_bytes must be in (0, unified_limit_bytes]")
+        for pname, plim in self.pool_limits_bytes.items():
+            if not isinstance(pname, str) or not pname.strip():
+                raise ValueError("pool name must be a non-empty string")
+            require_non_negative_int(plim, name=f"pool_limits_bytes[{pname!r}]")
+            if plim <= 0 or plim > self.unified_limit_bytes:
+                raise ValueError(f"pool limit for {pname!r} must be in (0, unified_limit_bytes]")
+        if self.combined_pool_limit_bytes is not None:
+            require_non_negative_int(self.combined_pool_limit_bytes, name="combined_pool_limit_bytes")
+            if self.combined_pool_limit_bytes <= 0 or self.combined_pool_limit_bytes > self.unified_limit_bytes:
+                raise ValueError("combined_pool_limit_bytes must be in (0, unified_limit_bytes]")
+        for skind, slim in self.slot_limits.items():
+            if not isinstance(skind, str) or not skind.strip():
+                raise ValueError("slot kind must be a non-empty string")
+            if isinstance(slim, bool) or not isinstance(slim, int) or slim < 1:
+                raise ValueError(f"slot limit for {skind!r} must be an integer >= 1")
 
     @classmethod
     def for_machine(
@@ -246,13 +264,20 @@ class Budgets:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "memsize_bytes": self.memsize_bytes,
             "unified_limit_bytes": self.unified_limit_bytes,
             "gpu_wired_limit_bytes": self.gpu_wired_limit_bytes,
             "guard_unified_bytes": self.guard_unified_bytes,
             "guard_gpu_bytes": self.guard_gpu_bytes,
         }
+        if self.pool_limits_bytes:
+            out["pool_limits_bytes"] = dict(self.pool_limits_bytes)
+        if self.combined_pool_limit_bytes is not None:
+            out["combined_pool_limit_bytes"] = self.combined_pool_limit_bytes
+        if self.slot_limits:
+            out["slot_limits"] = dict(self.slot_limits)
+        return out
 
 
 @dataclass
@@ -282,6 +307,11 @@ class LeaseRecord:
     reattach_only: bool = False
     parent_lease_id: str | None = None
     release_when_children_done: bool = False
+    pool: str | None = None
+    daemon_id: str | None = None
+    slot_kind: str | None = None
+    slot_group: str | None = None
+    slot_group_concurrency: int = 1
     extra: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -304,6 +334,10 @@ class LeaseRecord:
             "reclaim_count": self.reclaim_count,
             "disconnected": self.disconnected_ns is not None,
             "parent_lease_id": self.parent_lease_id,
+            "pool": self.pool,
+            "daemon_id": self.daemon_id,
+            "slot_kind": self.slot_kind,
+            "slot_group": self.slot_group,
         }
         if include_id:
             out["lease_id"] = self.lease_id

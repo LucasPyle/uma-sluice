@@ -107,6 +107,11 @@ class _PendingWaiter:
     parent_lease_id: str | None
     deadline_ns: int
     wall_deadline: float
+    pool: str | None = None
+    daemon_id: str | None = None
+    slot_kind: str | None = None
+    slot_group: str | None = None
+    slot_group_concurrency: int = 1
     cancelled: bool = False
 
 
@@ -351,6 +356,11 @@ class SluiceDaemon:
                     reclaim_cost=w.reclaim_cost,
                     caps=w.conn.caps,
                     parent_lease_id=w.parent_lease_id,
+                    pool=w.pool,
+                    daemon_id=w.daemon_id,
+                    slot_kind=w.slot_kind,
+                    slot_group=w.slot_group,
+                    slot_group_concurrency=w.slot_group_concurrency,
                 )
                 if outcome.granted and outcome.lease is not None:
                     outbound_replies.append((w.conn, w.req_id, outcome, outcome.lease.lease_id))
@@ -369,7 +379,7 @@ class SluiceDaemon:
                         outbound_reclaims.append((cmd.conn_id, cmd.to_event()))
                     highest_blocked_prio = w.priority
                     remaining.append(w)
-                elif outcome.error_code in ("warming", "memory_pressure", "thermal_pressure"):
+                elif outcome.error_code in ("warming", "memory_pressure", "thermal_pressure", "slot_busy"):
                     highest_blocked_prio = w.priority
                     remaining.append(w)
                 else:
@@ -583,6 +593,19 @@ class SluiceDaemon:
         label = str(msg.get("label") or client.client_name)[:80]
         raw_parent = msg.get("parent_lease_id")
         parent_lease_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent.strip() else None
+        raw_pool = msg.get("pool")
+        pool = str(raw_pool).strip()[:64] if isinstance(raw_pool, str) and raw_pool.strip() else None
+        raw_daemon = msg.get("daemon_id")
+        daemon_id = str(raw_daemon).strip()[:64] if isinstance(raw_daemon, str) and raw_daemon.strip() else None
+        raw_slot_kind = msg.get("slot_kind")
+        slot_kind = str(raw_slot_kind).strip()[:64] if isinstance(raw_slot_kind, str) and raw_slot_kind.strip() else None
+        raw_slot_group = msg.get("slot_group")
+        slot_group = str(raw_slot_group).strip()[:128] if isinstance(raw_slot_group, str) and raw_slot_group.strip() else None
+        try:
+            slot_group_concurrency = max(1, require_non_negative_int(msg.get("slot_group_concurrency", 1), name="slot_group_concurrency"))
+        except ValueError as exc:
+            client.send_json(error_reply(req_id, "invalid_request", str(exc)))
+            return
 
         ident, err = self._resolve_target_identity(client, msg.get("target_pid"))
         if err is not None or ident is None:
@@ -610,8 +633,13 @@ class SluiceDaemon:
                 reclaim_cost=reclaim_cost,
                 caps=client.caps,
                 parent_lease_id=parent_lease_id,
+                pool=pool,
+                daemon_id=daemon_id,
+                slot_kind=slot_kind,
+                slot_group=slot_group,
+                slot_group_concurrency=slot_group_concurrency,
             )
-            if outcome.granted or wait_ms == 0 or outcome.error_code not in ("insufficient_memory", "warming", "memory_pressure", "thermal_pressure"):
+            if outcome.granted or wait_ms == 0 or outcome.error_code not in ("insufficient_memory", "warming", "memory_pressure", "thermal_pressure", "slot_busy"):
                 sent = self._send_acquire_outcome(client, req_id, outcome)
                 if not sent and outcome.granted and outcome.lease is not None:
                     self.engine.release(conn_id=client.conn_id, lease_id=outcome.lease.lease_id)
@@ -643,6 +671,11 @@ class SluiceDaemon:
                 parent_lease_id=parent_lease_id,
                 deadline_ns=deadline_ns,
                 wall_deadline=wall_deadline,
+                pool=pool,
+                daemon_id=daemon_id,
+                slot_kind=slot_kind,
+                slot_group=slot_group,
+                slot_group_concurrency=slot_group_concurrency,
             )
             self._waiters.append(waiter)
         self._wake_scheduler.set()
@@ -684,6 +717,15 @@ class SluiceDaemon:
         label = str(msg.get("label") or client.client_name)[:80]
         raw_parent = msg.get("parent_lease_id")
         parent_lease_id = str(raw_parent) if isinstance(raw_parent, str) and raw_parent.strip() else None
+        raw_pool = msg.get("pool")
+        pool = str(raw_pool).strip()[:64] if isinstance(raw_pool, str) and raw_pool.strip() else None
+        raw_daemon = msg.get("daemon_id")
+        daemon_id = str(raw_daemon).strip()[:64] if isinstance(raw_daemon, str) and raw_daemon.strip() else None
+        raw_slot_kind = msg.get("slot_kind")
+        slot_kind = str(raw_slot_kind).strip()[:64] if isinstance(raw_slot_kind, str) and raw_slot_kind.strip() else None
+        raw_slot_group = msg.get("slot_group")
+        slot_group = str(raw_slot_group).strip()[:128] if isinstance(raw_slot_group, str) and raw_slot_group.strip() else None
+        slot_group_concurrency = max(1, int(msg.get("slot_group_concurrency", 1) or 1))
 
         ident, err = self._resolve_target_identity(client, msg.get("target_pid"))
         if err is not None or ident is None:
@@ -705,6 +747,11 @@ class SluiceDaemon:
             killable=killable,
             caps=client.caps,
             parent_lease_id=parent_lease_id,
+            pool=pool,
+            daemon_id=daemon_id,
+            slot_kind=slot_kind,
+            slot_group=slot_group,
+            slot_group_concurrency=slot_group_concurrency,
         )
         self._send_acquire_outcome(client, req_id, outcome)
 

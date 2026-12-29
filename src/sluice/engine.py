@@ -312,6 +312,135 @@ class SluiceEngine:
             "mps_memory_fraction": mps_frac,
         }
 
+    def _pool_used_bytes_locked(self, pool: str) -> int:
+        return sum(l.unified_bytes for l in self._leases.values() if l.pool == pool)
+
+    def _combined_pool_used_bytes_locked(self) -> int:
+        return sum(l.unified_bytes for l in self._leases.values() if l.pool is not None)
+
+    def _slot_usage_locked(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for skind, slim in self.budgets.slot_limits.items():
+            groups: dict[str, int] = {}
+            for l in self._leases.values():
+                if l.slot_kind == skind:
+                    gkey = l.slot_group if l.slot_group else f"anon:{l.lease_id}"
+                    groups[gkey] = groups.get(gkey, 0) + 1
+            out[skind] = {
+                "limit": slim,
+                "active_groups": len(groups),
+                "groups": groups,
+            }
+        return out
+
+    def _check_pool_and_slot_locked(
+        self,
+        *,
+        req_uni: int,
+        pool: str | None,
+        slot_kind: str | None,
+        slot_group: str | None,
+        slot_group_concurrency: int,
+    ) -> AdmissionOutcome | None:
+        if pool is not None:
+            if self.budgets.pool_limits_bytes and pool not in self.budgets.pool_limits_bytes:
+                return AdmissionOutcome(
+                    granted=False,
+                    error_code="invalid_request",
+                    error_message=f"Unknown memory pool {pool!r}",
+                )
+            plim = self.budgets.pool_limits_bytes.get(pool)
+            if plim is not None:
+                pused = self._pool_used_bytes_locked(pool)
+                if req_uni > plim:
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="exceeds_budget",
+                        error_message=f"Requested unified={req_uni} exceeds pool {pool!r} limit={plim}",
+                        detail={"pool": pool, "pool_limit_bytes": plim, "requested_unified_bytes": req_uni},
+                    )
+                if pused + req_uni > plim:
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="insufficient_memory",
+                        error_message=f"Pool {pool!r} budget full: used={pused}, requested={req_uni}, limit={plim}",
+                        retry_after_ms=1000,
+                        detail={
+                            "pool": pool,
+                            "pool_used_bytes": pused,
+                            "pool_limit_bytes": plim,
+                            "deficit_unified_bytes": (pused + req_uni) - plim,
+                            "deficit_gpu_bytes": 0,
+                        },
+                    )
+            if self.budgets.combined_pool_limit_bytes is not None:
+                cused = self._combined_pool_used_bytes_locked()
+                clim = self.budgets.combined_pool_limit_bytes
+                if cused + req_uni > clim:
+                    return AdmissionOutcome(
+                        granted=False,
+                        error_code="insufficient_memory",
+                        error_message=f"Combined pool budget full: used={cused}, requested={req_uni}, limit={clim}",
+                        retry_after_ms=1000,
+                        detail={
+                            "pool": pool,
+                            "combined_pool_used_bytes": cused,
+                            "combined_pool_limit_bytes": clim,
+                            "deficit_unified_bytes": (cused + req_uni) - clim,
+                            "deficit_gpu_bytes": 0,
+                        },
+                    )
+
+        if slot_kind is not None:
+            slim = self.budgets.slot_limits.get(slot_kind)
+            if slim is not None:
+                active_same_group = [
+                    l for l in self._leases.values()
+                    if l.slot_kind == slot_kind and slot_group and l.slot_group == slot_group
+                ]
+                if active_same_group:
+                    eff_conc = min(
+                        max(1, int(slot_group_concurrency)),
+                        min(max(1, l.slot_group_concurrency) for l in active_same_group),
+                    )
+                    if len(active_same_group) >= eff_conc:
+                        return AdmissionOutcome(
+                            granted=False,
+                            error_code="slot_busy",
+                            error_message=(
+                                f"Slot {slot_kind!r} group {slot_group!r} at concurrency cap "
+                                f"({len(active_same_group)}/{eff_conc})"
+                            ),
+                            retry_after_ms=500,
+                            detail={
+                                "slot_kind": slot_kind,
+                                "slot_group": slot_group,
+                                "active_in_group": len(active_same_group),
+                                "group_concurrency": eff_conc,
+                            },
+                        )
+                else:
+                    active_groups = {
+                        (l.slot_group if l.slot_group else f"anon:{l.lease_id}")
+                        for l in self._leases.values()
+                        if l.slot_kind == slot_kind
+                    }
+                    if len(active_groups) >= slim:
+                        return AdmissionOutcome(
+                            granted=False,
+                            error_code="slot_busy",
+                            error_message=(
+                                f"Capability slot {slot_kind!r} busy ({len(active_groups)}/{slim} active groups)"
+                            ),
+                            retry_after_ms=500,
+                            detail={
+                                "slot_kind": slot_kind,
+                                "active_groups": sorted(active_groups),
+                                "slot_limit": slim,
+                            },
+                        )
+        return None
+
     # --- Admission ---
 
     def try_acquire(
@@ -330,6 +459,11 @@ class SluiceEngine:
         reclaim_cost: int = 10,
         caps: tuple[str, ...] = (),
         parent_lease_id: str | None = None,
+        pool: str | None = None,
+        daemon_id: str | None = None,
+        slot_kind: str | None = None,
+        slot_group: str | None = None,
+        slot_group_concurrency: int = 1,
     ) -> AdmissionOutcome:
         """Attempt immediate non-blocking admission under coordinated telemetry."""
         req_uni = require_non_negative_int(unified_bytes, name="unified_bytes")
@@ -466,6 +600,18 @@ class SluiceEngine:
                         error_message="parent lease is draining and cannot accept new child requests",
                     )
 
+            # Enforce named pool limits and capability slot semaphores before host ceiling check
+            ps_deny = self._check_pool_and_slot_locked(
+                req_uni=req_uni,
+                pool=pool,
+                slot_kind=slot_kind,
+                slot_group=slot_group,
+                slot_group_concurrency=max(1, int(slot_group_concurrency)),
+            )
+            if ps_deny is not None:
+                self._denials_total += 1
+                return ps_deny
+
             # Budget inequalities
             u_uni, u_gpu = self._unmaterialized_locked(s, gen_fps)
             uni_ceiling = self.budgets.unified_limit_bytes - self.budgets.guard_unified_bytes
@@ -539,6 +685,11 @@ class SluiceEngine:
                 baseline_footprint_bytes=self._gen_baselines[gk],
                 current_gpu_limit_bytes=req_gpu,
                 parent_lease_id=parent_lease_id,
+                pool=pool,
+                daemon_id=daemon_id,
+                slot_kind=slot_kind,
+                slot_group=slot_group,
+                slot_group_concurrency=max(1, int(slot_group_concurrency)),
             )
             self._leases[lease_id] = lease
             self._grants_total += 1
@@ -573,6 +724,11 @@ class SluiceEngine:
         killable: bool = False,
         caps: tuple[str, ...] = (),
         parent_lease_id: str | None = None,
+        pool: str | None = None,
+        daemon_id: str | None = None,
+        slot_kind: str | None = None,
+        slot_group: str | None = None,
+        slot_group_concurrency: int = 1,
     ) -> AdmissionOutcome:
         """Re-register a running lease during post-restart warming with conservative baseline."""
         req_uni = require_non_negative_int(unified_bytes, name="unified_bytes")
@@ -652,6 +808,11 @@ class SluiceEngine:
                 baseline_footprint_bytes=self._gen_baselines[gk],
                 current_gpu_limit_bytes=req_gpu,
                 parent_lease_id=parent_lease_id,
+                pool=pool,
+                daemon_id=daemon_id,
+                slot_kind=slot_kind,
+                slot_group=slot_group,
+                slot_group_concurrency=max(1, int(slot_group_concurrency)),
                 reattach_only=True,
             )
             self._leases[lease_id] = lease
@@ -915,7 +1076,7 @@ class SluiceEngine:
             truncated = len(all_matching) > max_leases
             leases_out = all_matching[:max_leases]
 
-            return {
+            out_status = {
                 "epoch": self.epoch,
                 "state": "warming" if self.is_warming(now) else "ready",
                 "budgets": self.budgets.to_dict(),
@@ -931,3 +1092,15 @@ class SluiceEngine:
                 },
                 "recent_events": self._events[-15:],
             }
+            if self.budgets.pool_limits_bytes:
+                out_status["pools"] = {
+                    pname: {
+                        "limit_bytes": plim,
+                        "used_bytes": self._pool_used_bytes_locked(pname),
+                        "available_bytes": max(0, plim - self._pool_used_bytes_locked(pname)),
+                    }
+                    for pname, plim in self.budgets.pool_limits_bytes.items()
+                }
+            if self.budgets.slot_limits:
+                out_status["slots"] = self._slot_usage_locked()
+            return out_status
